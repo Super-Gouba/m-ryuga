@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.22] — 2026-12-01
+
+### Changed
+- **流序图更清爽** —— 参照 Wireshark 风格精简：SIP 行高 44→30px、DTMF 34→26px，去掉行内副标题注释和两端端口标签，注释与完整地址全部收进 hover tooltip。同样 14 条消息的流序图高度降低约 30%，每行只剩时间轴 + 箭头 + 消息标签，视觉噪音显著减少。
+
 ## [1.0.21] — 2026-11-30
 
 ### Changed

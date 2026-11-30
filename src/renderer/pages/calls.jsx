@@ -563,7 +563,7 @@ function LadderDiagram({ data, rows, pick, onPick }) {
     return () => ro.disconnect();
   }, []);
 
-  const ROW_H = 44, DTMF_H = 34, HEAD_H = 70, GUTTER = 100, PAD_R = 28;
+  const ROW_H = 30, DTMF_H = 26, HEAD_H = 64, GUTTER = 100, PAD_R = 28;
   const avail = Math.max(cw || 640, 420);
   // 参与方间距随容器伸缩（上限 480，避免超宽屏箭头过长）；媒体端点加入后放不下时横向滚动
   const ACTOR_W = Math.max(120, Math.min(480, (avail - GUTTER - PAD_R) / Math.max(1, actors.length)));
@@ -638,13 +638,9 @@ function LadderDiagram({ data, rows, pick, onPick }) {
                 {active && <rect x={0} y={y - h * 0.55} width={3} height={h} fill="var(--amber)" />}
                 <text x={offX + 12} y={y + 3.5} fontSize={10.5} fill="var(--fg3)" fontFamily="var(--font-mono)">{rel}</text>
                 <line x1={x1} y1={y} x2={x2} y2={y} stroke="var(--amber)" strokeWidth={1.4} strokeDasharray="5 4" opacity={.75} />
-                <rect x={mid - 52} y={y - 10} width={104} height={20} rx={10} fill="var(--warn-bg)" stroke="#ecd9b6" />
+                <rect x={mid - 46} y={y - 10} width={92} height={20} rx={10} fill="var(--warn-bg)" stroke="#ecd9b6" />
                 <text x={mid} y={y + 4} textAnchor="middle" fontSize={11} fontWeight="700" fill="var(--amber)"
                   fontFamily="var(--font-mono)">{t('ladder.dtmfKey', { d: d.digit })}</text>
-                {d.src && <text x={x1 + (x2 >= x1 ? -7 : 7)} y={y + 3.5} textAnchor={x2 >= x1 ? 'end' : 'start'} fontSize={9}
-                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(d.src).split(':').pop()}</text>}
-                {d.dst && <text x={x2 + (x2 >= x1 ? 7 : -7)} y={y + 3.5} textAnchor={x2 >= x1 ? 'start' : 'end'} fontSize={9}
-                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(d.dst).split(':').pop()}</text>}
                 <title>{`DTMF 按键 ${d.digit} · ${d.via} · ${fmtDateTime(r.tsUs)}`}</title>
               </g>
             );
@@ -670,14 +666,10 @@ function LadderDiagram({ data, rows, pick, onPick }) {
                 <text x={offX + 12} y={y + 3.5} fontSize={10.5} fill="var(--fg3)" fontFamily="var(--font-mono)">{rel}</text>
                 <line x1={x1} y1={y} x2={x2} y2={y} stroke="var(--orange)" strokeWidth={1.5} strokeDasharray="6 4" />
                 <polygon points={head} fill="var(--orange)" />
-                <text x={mid} y={y - 8} textAnchor="middle" fontSize={11} fontWeight="600"
+                <text x={mid} y={y + 3.5} textAnchor="middle" fontSize={11} fontWeight="600"
                   fill="var(--orange)" fontFamily="var(--font-mono)">
                   {`RTP (${md.codec}) · ${md.packets} 包`}
                 </text>
-                <text x={x1 + (x2 >= x1 ? -7 : 7)} y={y + 3.5} textAnchor={x2 >= x1 ? 'end' : 'start'} fontSize={9}
-                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.src).split(':').pop()}</text>
-                <text x={x2 + (x2 >= x1 ? 7 : -7)} y={y + 3.5} textAnchor={x2 >= x1 ? 'start' : 'end'} fontSize={9}
-                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.dst).split(':').pop()}</text>
                 <title>{`RTP ${md.codec} · ${md.packets} 包\n${md.src} → ${md.dst}${(md.observedSrc && (md.observedSrc !== md.src || md.observedDst !== md.dst)) ? `\n${t('mm.observed')}: ${md.observedSrc} → ${md.observedDst}` : ''}\n点击试听该方向音频`}</title>
               </g>
             );
@@ -693,6 +685,8 @@ function LadderDiagram({ data, rows, pick, onPick }) {
             ? `${x2 - 8},${y - 3.5} ${x2},${y} ${x2 - 8},${y + 3.5}`
             : `${x2 + 8},${y - 3.5} ${x2},${y} ${x2 + 8},${y + 3.5}`;
           const mid = (x1 + x2) / 2;
+          const annoLine = anno ? `${anno.text} · ` : '';
+          const cseqLine = m.kind === 'request' ? `CSeq ${m.cseq}` : `CSeq ${m.cseq} ${m.cseqMethod}`;
           return (
             <g key={`s${ri}`} role="button" tabIndex={0} onClick={() => onPick({ type: 'sip', idx: r.idx })}
               onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); onPick({ type: 'sip', idx: r.idx }); } }}
@@ -704,23 +698,9 @@ function LadderDiagram({ data, rows, pick, onPick }) {
               <text x={offX + 12} y={y + 3.5} fontSize={10.5} fill="var(--fg3)" fontFamily="var(--font-mono)">{rel}</text>
               <line x1={x1} y1={y} x2={x2} y2={y} stroke={c} strokeWidth={1.7} />
               <polygon points={head} fill={c} />
-              <text x={mid} y={y - 9} textAnchor="middle" fontSize={12} fontWeight="700"
+              <text x={mid} y={y + 3.5} textAnchor="middle" fontSize={11.5} fontWeight={700}
                 fill={c} fontFamily="var(--font-mono)">{msgLabel(m)}</text>
-              {anno ? (
-                <text x={mid} y={y + 15} textAnchor="middle" fontSize={9.5} fontWeight={600}
-                  fill={annoTone[anno.tone]} fontFamily="var(--font-ui)">
-                  {anno.text}<tspan fill="var(--fg3)" fontWeight={400} fontFamily="var(--font-mono)"
-                    fontSize={9}>{` · CSeq ${m.cseq}${m.kind === 'request' ? '' : ' ' + m.cseqMethod}`}</tspan>
-                </text>
-              ) : (
-                <text x={mid} y={y + 15} textAnchor="middle" fontSize={9.5} fill="var(--fg3)"
-                  fontFamily="var(--font-mono)">{m.kind === 'request' ? `CSeq ${m.cseq}` : `CSeq ${m.cseq} ${m.cseqMethod}`}</text>
-              )}
-              <text x={x1 + dir * -7} y={y + 3.5} textAnchor={dir === 1 ? 'end' : 'start'} fontSize={9}
-                fill="var(--fg3)" fontFamily="var(--font-mono)">{m.src.split(':').pop()}</text>
-              <text x={x2 + dir * 7} y={y + 3.5} textAnchor={dir === 1 ? 'start' : 'end'} fontSize={9}
-                fill="var(--fg3)" fontFamily="var(--font-mono)">{m.dst.split(':').pop()}</text>
-              <title>{`${msgLabel(m)}  ·  ${fmtDateTime(r.tsUs)}\n${m.src} → ${m.dst}\nCall-ID: ${m.callId || ''}`}</title>
+              <title>{`${msgLabel(m)}  ·  ${fmtDateTime(r.tsUs)}\n${m.src} → ${m.dst}\n${annoLine}${cseqLine}\nCall-ID: ${m.callId || ''}`}</title>
             </g>
           );
         })}
