@@ -63,6 +63,35 @@ gh release create v<version> --title "M-Ryuga <version>" \
 > GitHub REST API (`/git/blobs` → `/git/trees` → `/git/commits` → `/git/refs`) and upload assets with
 > `gh release create`. Both paths must produce the same tree.
 
+### REST push local alignment (critical)
+
+Direct `git push` to github.com:443 is blocked in this environment, so commits are created on the
+remote via the REST API and the local repo is aligned **afterwards**. The alignment step must use
+the remote object, never a locally refactored one:
+
+```bash
+# 1. Before anything, confirm the local parent matches the remote parent.
+git fetch origin main
+gh api repos/Super-Gouba/m-ryuga/git/refs/heads/main --jq .object.sha
+git rev-parse origin/main
+#   They MUST be equal. If they differ, the local repo has drifted — stop and reconcile first.
+
+# 2. Create blobs / tree / commit / PATCH ref via the REST API as above.
+#    Do NOT run `git commit-tree` locally to "mirror" the remote commit — the author timestamp
+#    serialised by GitHub (+0000) differs from a locally reconstructed one (+0800), producing a
+#    different SHA and a fork between local and remote.
+
+# 3. After the remote commit exists, align local refs directly to the remote SHA:
+git fetch origin main
+git update-ref refs/heads/main        origin/main
+git update-ref refs/remotes/origin/main origin/main
+git reset --mixed HEAD
+```
+
+Rule of thumb: the local repo should only ever **point at** remote commit objects. It must never
+**invent** its own commit objects for the same content. If `git rev-parse HEAD` and
+`gh api .../refs/heads/main` disagree after a release, the local alignment step was wrong.
+
 Release notes must include:
 
 - a one-paragraph summary,
