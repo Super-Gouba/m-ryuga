@@ -666,7 +666,7 @@ function LadderDiagram({ data, rows, pick, onPick }) {
                 <text x={offX + 12} y={y + 3.5} fontSize={10.5} fill="var(--fg3)" fontFamily="var(--font-mono)">{rel}</text>
                 <line x1={x1} y1={y} x2={x2} y2={y} stroke="var(--orange)" strokeWidth={1.5} strokeDasharray="6 4" />
                 <polygon points={head} fill="var(--orange)" />
-                <text x={mid} y={y + 3.5} textAnchor="middle" fontSize={11} fontWeight="600"
+                <text x={mid} y={y - 7} textAnchor="middle" fontSize={11} fontWeight="600"
                   fill="var(--orange)" fontFamily="var(--font-mono)">
                   {`RTP (${md.codec}) · ${md.packets} 包`}
                 </text>
@@ -698,7 +698,7 @@ function LadderDiagram({ data, rows, pick, onPick }) {
               <text x={offX + 12} y={y + 3.5} fontSize={10.5} fill="var(--fg3)" fontFamily="var(--font-mono)">{rel}</text>
               <line x1={x1} y1={y} x2={x2} y2={y} stroke={c} strokeWidth={1.7} />
               <polygon points={head} fill={c} />
-              <text x={mid} y={y + 3.5} textAnchor="middle" fontSize={11.5} fontWeight={700}
+              <text x={mid} y={y - 7} textAnchor="middle" fontSize={11.5} fontWeight={700}
                 fill={c} fontFamily="var(--font-mono)">{msgLabel(m)}</text>
               <title>{`${msgLabel(m)}  ·  ${fmtDateTime(r.tsUs)}\n${m.src} → ${m.dst}\n${annoLine}${cseqLine}\nCall-ID: ${m.callId || ''}`}</title>
             </g>

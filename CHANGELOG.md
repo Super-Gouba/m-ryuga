@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.23] — 2026-12-01
+
+### Fixed
+- **流序图消息标签与箭头重叠** —— v1.0.22 简化行高时误把 SIP/RTP 消息标签从箭头上侧（`y - 9`）改到了箭线上（`y + 3.5`），导致 "INVITE / SDP"、"100 Trying"、"RTP (PCMA) · 961 包" 等文字直接压在箭头上。已恢复到箭头上侧（`y - 7`）。
+
 ## [1.0.22] — 2026-12-01
 
 ### Changed
