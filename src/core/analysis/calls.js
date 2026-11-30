@@ -196,6 +196,10 @@ class CallAnalyzer {
         if (best) { stream.callId = best.callId; best.rtpStreams.add(key); }
       }
     }
+    // SBC leg 配对：同一通通话在 SBC 两侧产生两个 dialog（Call-ID 不同），
+    // 通常表现为：被叫号码相同、主叫号码差一个 'a' 前缀（SBC 加的 A-leg 标记）、
+    // 时间戳相差 < 3s。把它们合并成一通。
+    this._mergeSbcLegs();
     // 为每路流确定方向（基于通话内 SDP 的 fromTag）
     for (const call of this.calls.values()) {
       const ep0 = call.sdp[0]; // 第一个 offer（通常主叫→被叫）
@@ -212,6 +216,67 @@ class CallAnalyzer {
       call.rtpStreams = [...call.rtpStreams].map(k => this.rtpStreams.get(k).finalize()).filter(Boolean);
     }
     return [...this.calls.values()];
+  }
+
+  /**
+   * SBC leg 配对合并。
+   * 规则（满足全部才合并）：
+   *   1) 两个 call 的 fromUser 互为 "a" + 对方 或 对方 + "a" 前缀（SBC 改写主叫号码）
+   *   2) toUser 完全相同（被叫号码）
+   *   3) 两个 call 的 firstUs 相差 < 3s（SBC 转发延迟）
+   *   4) 尚未被合并过
+   * 合并时保留主侧（先发生的 leg）的 callId，把另一侧的 msgs/rtpStreams/sdp 并入。
+   */
+  _mergeSbcLegs() {
+    const calls = [...this.calls.values()];
+    const merged = new Set();
+    const norm = u => (u || '').replace(/^a/, '').replace(/[^\d]/g, '');
+    for (let i = 0; i < calls.length; i++) {
+      const a = calls[i];
+      if (merged.has(a.callId)) continue;
+      const aFrom = norm(a.fromUser);
+      const aTo = norm(a.toUser);
+      if (!aFrom || !aTo) continue;
+      for (let j = i + 1; j < calls.length; j++) {
+        const b = calls[j];
+        if (merged.has(b.callId)) continue;
+        const bFrom = norm(b.fromUser);
+        const bTo = norm(b.toUser);
+        if (!bFrom || !bTo) continue;
+        // 规则 1：主叫号码去 'a' 前缀后相同
+        if (aFrom !== bFrom) continue;
+        // 规则 2：被叫号码相同
+        if (aTo !== bTo) continue;
+        // 规则 3：时间差 < 3s
+        const dt = Math.abs(a.firstUs - b.firstUs);
+        if (dt > 3e6) continue;
+        // 合并：先发生的为主侧
+        const master = a.firstUs <= b.firstUs ? a : b;
+        const slave = a.firstUs <= b.firstUs ? b : a;
+        // 并入消息
+        master.msgs.push(...slave.msgs);
+        // 并入 RTP 流
+        for (const k of slave.rtpStreams) master.rtpStreams.add(k);
+        // 并入 SDP
+        master.sdp.push(...slave.sdp);
+        // 更新 RTP 流的 callId 指向主侧
+        for (const k of slave.rtpStreams) {
+          const st = this.rtpStreams.get(k);
+          if (st) st.callId = master.callId;
+        }
+        // 更新时间范围
+        master.firstUs = Math.min(master.firstUs, slave.firstUs);
+        master.lastUs = Math.max(master.lastUs, slave.lastUs);
+        // 标记已合并
+        merged.add(slave.callId);
+        // 记录 leg 关系（供 ladder 显示）
+        master.mergedLegs = master.mergedLegs || [master.callId];
+        master.mergedLegs.push(slave.callId);
+        break; // 每个 master 只合并一个 slave
+      }
+    }
+    // 从 calls map 删除被合并的
+    for (const id of merged) this.calls.delete(id);
   }
 
   _guessDir(call, stream, ep0) {

@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.21] — 2026-11-30
+
+### Changed
+- **SBC 旁路抓包自动配对** —— 同一通通话在 SBC 两侧（主叫→SBC 与 SBC→被叫）会产生两个不同 Call-ID 的 dialog，此前被识别成两通独立通话。现在按"主叫号码去 `a` 前缀后相同 + 被叫号码相同 + 两个 dialog 时间相差 < 3 秒"三条规则自动合并为一通，消息、RTP 流、SDP 端点全部并入主侧 dialog。典型 SBC 抓包的通话列表从 N 条降到 N/2 条。
+
 ## [1.0.20] — 2026-11-30
 
 ### Fixed

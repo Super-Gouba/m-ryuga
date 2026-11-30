@@ -310,6 +310,32 @@ console.log(`合成抓包：${pkts.length} 包 → ${pcapFile}`);
   ok(resolve('172.16.167.48:24490') === '121.41.91.21:24490', 'NAT 改写 IP 时按端口回映射 SDP 端点');
   ok(resolve('9.9.9.9:1234') === '9.9.9.9:1234', '无匹配时保留实际抓包地址');
 
+  console.log('\n[12] SBC leg 配对合并');
+  {
+    const { CallAnalyzer } = require('../src/core/analysis/calls');
+    const ana = new CallAnalyzer('test');
+    // 模拟两个 leg：主叫 02066210518，被叫 15800402149，时间相差 1ms
+    const mkMsg = (callId, fromUser, toUser, tsUs) => ({
+      isSip: true, callId, kind: 'request', method: 'INVITE', cseq: 1,
+      from: { user: fromUser, uri: `sip:${fromUser}@x` }, to: { user: toUser, uri: `sip:${toUser}@x` },
+      fromTag: 'a', toTag: null, srcIp: '10.0.0.1', sport: 5060, dstIp: '10.0.0.2', dport: 5060
+    });
+    ana.feed(0, { proto: 'UDP', srcIp: '106.54.10.165', sport: 5060, dstIp: '192.168.0.66', dport: 55060, payload: Buffer.from('INVITE sip:15800402149@x SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1\r\nFrom: <sip:02066210518@x>;tag=a\r\nTo: <sip:15800402149@x>\r\nCall-ID: leg1@x\r\nCSeq: 1 INVITE\r\n\r\n') }, { off: 0 });
+    ana.feed(1000, { proto: 'UDP', srcIp: '192.168.0.66', sport: 55060, dstIp: '101.132.144.155', dport: 63030, payload: Buffer.from('INVITE sip:15800402149@x SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1\r\nFrom: <sip:a02066210518@x>;tag=b\r\nTo: <sip:15800402149@x>\r\nCall-ID: leg2@x\r\nCSeq: 1 INVITE\r\n\r\n') }, { off: 0 });
+    const calls = ana.finalize();
+    ok(calls.length === 1, `SBC leg 合并为 1 通（实际 ${calls.length}）`);
+    ok(calls[0].mergedLegs && calls[0].mergedLegs.length === 2, `记录 2 个 leg（实际 ${calls[0].mergedLegs?.length}）`);
+  }
+  {
+    // 不同被叫不应合并
+    const { CallAnalyzer } = require('../src/core/analysis/calls');
+    const ana = new CallAnalyzer('test');
+    ana.feed(0, { proto: 'UDP', srcIp: '10.0.0.1', sport: 5060, dstIp: '10.0.0.2', dport: 5060, payload: Buffer.from('INVITE sip:111@x SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1\r\nFrom: <sip:02066210518@x>;tag=a\r\nTo: <sip:111@x>\r\nCall-ID: c1@x\r\nCSeq: 1 INVITE\r\n\r\n') }, { off: 0 });
+    ana.feed(1000, { proto: 'UDP', srcIp: '10.0.0.1', sport: 5060, dstIp: '10.0.0.2', dport: 5060, payload: Buffer.from('INVITE sip:222@x SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1\r\nFrom: <sip:a02066210518@x>;tag=b\r\nTo: <sip:222@x>\r\nCall-ID: c2@x\r\nCSeq: 1 INVITE\r\n\r\n') }, { off: 0 });
+    const calls = ana.finalize();
+    ok(calls.length === 2, `不同被叫不合并（实际 ${calls.length}）`);
+  }
+
   console.log(`\n========== 结果：${pass} 通过 / ${fail} 失败 ==========`);
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('FATAL', e); process.exit(1); });
