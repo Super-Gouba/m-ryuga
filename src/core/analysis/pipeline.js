@@ -40,11 +40,17 @@ async function analyzeFile(filePath, fileId, onProgress, signal) {
   const t0 = Date.now();
 
   try {
+    let sinceYield = 0;
     for await (const pkt of readCapture(filePath, signal)) {
       if (signal?.aborted) { abortedMidway = true; break; }
       const dec = decodePacket(pkt.data, pkt.link);
       if (dec) {
         analyzer.feed(pkt.tsUs, dec, { off: 0, ifaceId: pkt.ifaceId });
+      }
+      // 每 200 包让出一次事件循环，避免主进程在大包上同步阻塞 IPC / UI
+      if (++sinceYield >= 200) {
+        sinceYield = 0;
+        await new Promise(r => setImmediate(r));
       }
       const pct = Math.min(99, Math.round((Date.now() - t0) / 50)); // 无法精确知道总包数，按时间估算展示
       // 用文件读取进度更准确：reader 内部 pos 不可见，这里用 stat.size 与估算吞吐
@@ -144,6 +150,7 @@ async function analyzeMedia(analyzed, callId, onProgress, signal) {
   const needFlows = new Set(callRtp.map(s => s.key));
   const t0 = Date.now();
   try {
+    let sinceYield = 0;
     for await (const pkt of readCapture(analyzed.filePath, signal)) {
       if (signal?.aborted) break;
       const dec = decodePacket(pkt.data, pkt.link);
@@ -168,6 +175,11 @@ async function analyzeMedia(analyzed, callId, onProgress, signal) {
         analyzer.rtpStreams.set(key, st);
       }
       st.addRtp(pkt.tsUs, rtp, null);
+      // 每 200 包让出事件循环，避免媒体重扫时阻塞主进程
+      if (++sinceYield >= 200) {
+        sinceYield = 0;
+        await new Promise(r => setImmediate(r));
+      }
       if (Date.now() - t0 > 200) {
         onProgress?.({ stage: 'media-collect', pct: null, detail: `收集 ${[...analyzer.rtpStreams.values()].reduce((n, s) => n + s.pkts.length, 0)} RTP 包` });
       }
@@ -242,6 +254,7 @@ async function reparseInfoBodies(filePath, infoMsgs, signal) {
   const { parseSip } = require('../sip/parser');
   const out = [];
   const targets = infoMsgs.map(m => ({ tsUs: m.tsUs, src: m.src }));
+  let sinceYield = 0;
   for await (const pkt of readCapture(filePath, signal)) {
     if (signal?.aborted || out.length >= targets.length) break;
     const dec = decodePacket(pkt.data, pkt.link);
@@ -251,6 +264,10 @@ async function reparseInfoBodies(filePath, infoMsgs, signal) {
     if (!msg || msg.method !== 'INFO') continue;
     const hit = targets.find(t => Math.abs(t.tsUs - pkt.tsUs) < 2e6 && t.src === `${dec.srcIp}:${dec.sport}`);
     if (hit) out.push({ tsUs: pkt.tsUs, body: msg.body || '', contentType: msg.contentType });
+    if (++sinceYield >= 200) {
+      sinceYield = 0;
+      await new Promise(r => setImmediate(r));
+    }
   }
   return out;
 }
@@ -283,7 +300,9 @@ async function scanCallDtmf(analyzed, callId, signal) {
     const need = new Map(callStreams.map(s => [s.key, s]));
     const buckets = new Map();
     try {
+      let sinceYield = 0;
       for await (const pkt of readCapture(analyzed.filePath, signal)) {
+        if (signal?.aborted) break;
         const dec = decodePacket(pkt.data, pkt.link);
         if (!dec || dec.proto !== 'UDP' || dec.payload.length < 12) continue;
         const key = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
@@ -292,6 +311,11 @@ async function scanCallDtmf(analyzed, callId, signal) {
         if (!rtp) continue;
         if (!buckets.has(key)) buckets.set(key, []);
         buckets.get(key).push({ tsUs: pkt.tsUs, ...rtp });
+        // 每 200 包让出事件循环，避免重扫大文件时阻塞主进程
+        if (++sinceYield >= 200) {
+          sinceYield = 0;
+          await new Promise(r => setImmediate(r));
+        }
       }
     } catch { /* 截断文件：返回已扫描到的部分 */ }
 

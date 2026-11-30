@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.20] — 2026-11-30
+
+### Fixed
+- **Opening a large capture no longer freezes the app** — the main process used to run the whole pcap scan (first parse, DTMF re-scan, media re-scan, INFO body re-scan) as one synchronous block, so the window could stay white for several seconds on slower machines and look like the whole PC had hung. Each scan loop now yields the event loop every 200 packets, so IPC, UI and the update checker keep responding while the file is being read.
+- **Smaller IPC payload for audio** — the waveform histogram was converted from a `Float32Array` to a plain JS array before being sent to the renderer, which added needless serialization on long calls. It is now sent as a typed array directly (structured-clone native), shaving a few megabytes off the media analyze response.
+
 ## [1.0.19] — 2026-11-23
 
 ### Changed

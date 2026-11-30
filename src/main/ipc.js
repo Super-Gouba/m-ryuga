@@ -113,18 +113,18 @@ function registerIpc(app, win) {
     try {
       const onProgress = (p) => send('task:progress', { id, ...p });
       const media = await analyzeMedia(s, callId, onProgress, ac.signal);
-      // PCM 转 ArrayBuffer 传渲染层（限制 60MB 防溢出）
+      // PCM 转 ArrayBuffer 传渲染层（限制 60MB 防溢出）；waveform 直接传 Float32Array（结构化克隆原生支持，避免 Array.from 开销）
       const streams = {};
       for (const [slot, st] of Object.entries(media.streams)) {
         if (st.pcm) {
           const bytes = st.pcm.length * 2;
           if (bytes > 60 * 1024 * 1024) {
-            streams[slot] = { ...st, pcm: null, waveform: st.waveform ? Array.from(st.waveform) : null, tooLarge: true };
+            streams[slot] = { ...st, pcm: null, waveform: st.waveform || null, tooLarge: true };
           } else {
-            streams[slot] = { ...st, pcm: st.pcm.buffer.slice(st.pcm.byteOffset, st.pcm.byteOffset + bytes), waveform: st.waveform ? Array.from(st.waveform) : null };
+            streams[slot] = { ...st, pcm: st.pcm.buffer.slice(st.pcm.byteOffset, st.pcm.byteOffset + bytes), waveform: st.waveform || null };
           }
         } else {
-          streams[slot] = { ...st, waveform: st.waveform ? Array.from(st.waveform) : null };
+          streams[slot] = { ...st, waveform: st.waveform || null };
         }
       }
       finishTask(id, 'done');
