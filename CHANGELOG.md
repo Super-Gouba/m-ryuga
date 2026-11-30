@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.24] — 2026-12-01
+
+### Changed
+- **流序图参照 Wireshark 风格重构** —— SIP 和 RTP 现在共用同一组生命线（按 IP 归并），不再拆成独立的媒体参与方。同 IP 的不同端口（SIP 5060 / RTP 高端口）画在同一条竖线上，端口只在箭头端点以小字标注。之前 4 条线（SIP 两条 + RTP 两条）中间留白一片的问题消失了，流序图整体连贯紧凑。
+
 ## [1.0.23] — 2026-12-01
 
 ### Fixed

@@ -602,7 +602,8 @@ function LadderDiagram({ data, rows, pick, onPick }) {
         <line x1={offX + GUTTER - 14} y1={4} x2={offX + GUTTER - 14} y2={H - 4} stroke="var(--line)" />
 
         {actors.map((a, i) => {
-          const [host, port] = String(a.label).split(':');
+          const label = String(a.label);
+          const host = label.split(':')[0];
           const boxW = Math.min(ACTOR_W - 20, 200);
           const isMedia = a.kind === 'media';
           return (
@@ -610,10 +611,12 @@ function LadderDiagram({ data, rows, pick, onPick }) {
               <rect x={actorX(i) - boxW / 2} y={8} width={boxW} height={50} rx={8}
                 fill={isMedia ? 'var(--accent-soft)' : 'var(--bg2)'}
                 stroke={isMedia ? 'var(--accent-line)' : 'var(--line2)'} />
-              <text x={actorX(i)} y={27} textAnchor="middle" fontSize={12} fontWeight={700} fill="var(--fg)"
-                fontFamily="var(--font-mono)">{trunc(host, 20)}</text>
-              <text x={actorX(i)} y={45} textAnchor="middle" fontSize={9.5} fill={isMedia ? 'var(--accent-dark)' : 'var(--fg3)'}
-                fontFamily="var(--font-mono)">{port ? `:${port}` : ''}{isMedia ? ` · ${t('ladder.media')}` : ''}</text>
+              <text x={actorX(i)} y={35} textAnchor="middle" fontSize={12} fontWeight={700} fill="var(--fg)"
+                fontFamily="var(--font-mono)">{trunc(host, 22)}</text>
+              {isMedia && (
+                <text x={actorX(i)} y={49} textAnchor="middle" fontSize={9} fill="var(--accent-dark)"
+                  fontFamily="var(--font-ui)">{t('ladder.media')}</text>
+              )}
               <line x1={actorX(i)} y1={HEAD_H} x2={actorX(i)} y2={H - 8} stroke="var(--line2)" strokeDasharray="4 5" />
             </g>
           );
@@ -670,6 +673,10 @@ function LadderDiagram({ data, rows, pick, onPick }) {
                   fill="var(--orange)" fontFamily="var(--font-mono)">
                   {`RTP (${md.codec}) · ${md.packets} 包`}
                 </text>
+                <text x={x1 + dir * -6} y={y + 3.5} textAnchor={dir === 1 ? 'end' : 'start'} fontSize={9}
+                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.src).split(':').pop()}</text>
+                <text x={x2 + dir * 6} y={y + 3.5} textAnchor={dir === 1 ? 'start' : 'end'} fontSize={9}
+                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.dst).split(':').pop()}</text>
                 <title>{`RTP ${md.codec} · ${md.packets} 包\n${md.src} → ${md.dst}${(md.observedSrc && (md.observedSrc !== md.src || md.observedDst !== md.dst)) ? `\n${t('mm.observed')}: ${md.observedSrc} → ${md.observedDst}` : ''}\n点击试听该方向音频`}</title>
               </g>
             );
@@ -713,7 +720,7 @@ function idxOfActor(actors, addr, fallback) {
   if (!addr) return fallback;
   const exact = actors.findIndex(a => a.label === addr);
   if (exact >= 0) return exact;
-  // 同一 IP 的不同端口仍归属同一参与方（SIP 5060 与 RTP 高端口）
+  // 同一 IP 的不同端口归属同一生命线（SIP 5060 与 RTP 高端口共用一条线，Wireshark 风格）
   const ip = String(addr).split(':')[0];
   const byIp = actors.findIndex(a => String(a.label).split(':')[0] === ip);
   return byIp >= 0 ? byIp : fallback;
