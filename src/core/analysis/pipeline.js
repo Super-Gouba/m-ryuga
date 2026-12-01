@@ -423,13 +423,16 @@ function callLadder(analyzed, callId) {
     })
     .sort((a, b) => a.startUs - b.startUs);
 
-  // 媒体端点以 SDP（c= / m=）为准；实际抓到的 RTP 地址另存为 observed，便于 NAT / 媒体服务器改写时对照
-  const { eps, resolve } = sdpMediaEndpoints(analyzed, callId);
+  // 保留实际抓到的 RTP 地址（不按 SDP resolve 替换）
+  // SDP 声明的媒体 IP 在 NAT 场景下与实际抓包 IP 不同，替换会导致错误映射
+  // observed 字段保留 SDP 声明地址，供 tooltip 对照
+  const { eps } = sdpMediaEndpoints(analyzed, callId);
   for (const m of media) {
     m.observedSrc = m.src;
     m.observedDst = m.dst;
-    m.src = resolve(m.src);
-    m.dst = resolve(m.dst);
+    // SDP 端点仅作记录，不替换实际地址
+    m.sdpSrc = eps.find(e => e.port === Number(String(m.src).split(':')[1]))?.addr;
+    m.sdpDst = eps.find(e => e.port === Number(String(m.dst).split(':')[1]))?.addr;
   }
 
   // RTP 端点不补成独立参与方：按 dialog 方向映射到 SIP 生命线（Wireshark 风格）

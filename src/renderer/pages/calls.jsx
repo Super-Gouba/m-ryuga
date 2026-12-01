@@ -651,8 +651,20 @@ function LadderDiagram({ data, rows, pick, onPick }) {
 
           if (r.type === 'rtp') {
             const md = data.media[r.idx];
-            const from = idxOfActor(actors, md.src, callerIdx);
-            const to = idxOfActor(actors, md.dst, calleeIdx);
+            // RTP 端点按实际 IP 匹配 SIP 生命线；匹配不到时按 dialog 方向 fallback
+            // dir=A2B: src=被叫侧, dst=主叫侧; dir=A→B: src=主叫侧, dst=被叫侧
+            const srcIdx = idxOfActor(actors, md.src, -1);
+            const dstIdx = idxOfActor(actors, md.dst, -1);
+            let from, to;
+            if (srcIdx >= 0 && dstIdx >= 0) {
+              from = srcIdx; to = dstIdx;
+            } else if (srcIdx >= 0) {
+              from = srcIdx; to = srcIdx === callerIdx ? calleeIdx : callerIdx;
+            } else if (dstIdx >= 0) {
+              to = dstIdx; from = dstIdx === callerIdx ? calleeIdx : callerIdx;
+            } else {
+              from = callerIdx; to = calleeIdx;
+            }
             const x1 = actorX(from), x2 = actorX(to);
             const mid = (x1 + x2) / 2;
             const dir = x2 >= x1 ? 1 : -1;

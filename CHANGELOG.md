@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.26] — 2026-12-01
+
+### Fixed
+- **RTP 端点方向与地址修复** —— 之前 `sdpMediaEndpoints.resolve()` 会把实际抓到的 RTP 地址按端口匹配替换成 SDP 声明地址（NAT 场景下 SDP 声明的媒体 IP 与实际抓包 IP 不同），导致 RTP 被映射到错误的生命线。现在保留实际抓到的 RTP 地址，SDP 声明地址只作 `sdpSrc/sdpDst` 记录供 tooltip 对照。
+- **RTP 行端点映射逻辑** —— 之前 `src` 固定 fallback 到主叫线、`dst` 固定 fallback 到被叫线，SBC 场景下 RTP src（媒体服务器）是被叫侧，导致方向反了。现在按实际 IP 匹配 SIP 生命线，匹配不到时根据已匹配的一端推导另一端。
+
 ## [1.0.25] — 2026-12-01
 
 ### Changed
