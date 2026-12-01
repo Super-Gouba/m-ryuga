@@ -723,7 +723,14 @@ function idxOfActor(actors, addr, fallback) {
   // 同一 IP 的不同端口归属同一生命线（SIP 5060 与 RTP 高端口共用一条线，Wireshark 风格）
   const ip = String(addr).split(':')[0];
   const byIp = actors.findIndex(a => String(a.label).split(':')[0] === ip);
-  return byIp >= 0 ? byIp : fallback;
+  if (byIp >= 0) return byIp;
+  // 媒体端点映射：SBC/B2BUA 场景 RTP 端点 IP 与 SIP 完全不同
+  // 通过 mediaEndpoints 数组反向查找归属的生命线
+  for (let i = 0; i < actors.length; i++) {
+    const eps = actors[i].mediaEndpoints;
+    if (eps && eps.includes(addr)) return i;
+  }
+  return fallback;
 }
 
 /* 报文详情面板 */

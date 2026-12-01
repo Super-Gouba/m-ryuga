@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.25] — 2026-12-01
+
+### Changed
+- **SBC/B2BUA 场景 RTP 也归并到 SIP 生命线** —— 之前按 IP 归并只解决了同 IP 不同端口的情况，但 SBC 旁路抓包里 RTP 媒体端点（如 `47.99.182.83` ↔ `121.199.6.100`）与 SIP 信令端点（`172.16.175.100` ↔ `120.27.193.208`）IP 完全不同，仍被拆成独立的媒体参与方。现在 RTP 端点按 dialog 方向映射到主叫/被叫 SIP 线，不再补成独立生命线。流序图从 4 条线收缩到 2~3 条，SIP 信令与 RTP 媒体画在同一组竖线之间。
+
 ## [1.0.24] — 2026-12-01
 
 ### Changed

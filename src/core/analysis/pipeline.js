@@ -432,19 +432,30 @@ function callLadder(analyzed, callId) {
     m.dst = resolve(m.dst);
   }
 
-  // RTP 对端可能不在 SIP 参与方里（典型：媒体经 B2BUA 转到另一台媒体服务器），补成独立参与方
-  // 按 IP 归并：同 IP 的不同端口（SIP 5060 / RTP 高端口）共用一条生命线，参照 Wireshark 风格
+  // RTP 端点不补成独立参与方：按 dialog 方向映射到 SIP 生命线（Wireshark 风格）
+  // 主叫方向 RTP → 主叫 SIP 线，被叫方向 RTP → 被叫 SIP 线
+  // 同 IP 不同端口（SIP 5060 / RTP 高端口）共用一条竖线
   const actorIps = new Set(actors.map(a => String(a.label).split(':')[0]));
-  const addMediaActor = (addr) => {
+  const callerIdx = actors.findIndex(a => a.kind !== 'media');
+  const calleeIdx = actors.length > 1 ? (callerIdx === 0 ? 1 : 0) : 0;
+  const addMediaActor = (addr, dir) => {
     if (!addr) return;
     const ip = String(addr).split(':')[0];
     if (actorIps.has(ip)) return;
-    actorIps.add(ip);
-    actors.push({ id: addr, label: addr, kind: 'media' });
+    // 新媒体端点：不补成独立线，而是映射到最近的 SIP 参与方
+    // dir: 0=主叫侧(src), 1=被叫侧(dst)
+    const targetIdx = dir === 0 ? callerIdx : calleeIdx;
+    if (actors[targetIdx]) {
+      // 记录映射：渲染时 idxOfActor 用 observed 地址查找
+      actors[targetIdx].mediaEndpoints = actors[targetIdx].mediaEndpoints || [];
+      actors[targetIdx].mediaEndpoints.push(addr);
+    }
   };
-  // 先补 SDP 声明的媒体地址（即使这通电话没抓到 RTP，也能看到协商结果）
-  for (const e of eps) addMediaActor(e.addr);
-  for (const m of media) { addMediaActor(m.src); addMediaActor(m.dst); }
+  for (const e of eps) { /* SDP 端点不单独补线 */ }
+  for (const m of media) {
+    addMediaActor(m.src, 0);
+    addMediaActor(m.dst, 1);
+  }
 
   return { actors, lanes, msgs: msgs.map(m => ({ ...m, cls: msgClass(m) })), media };
 }
