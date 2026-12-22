@@ -685,9 +685,9 @@ function LadderDiagram({ data, rows, pick, onPick }) {
                   fill="var(--orange)" fontFamily="var(--font-mono)">
                   {`RTP (${md.codec}) · ${md.packets} 包`}
                 </text>
-                <text x={x1 + dir * -6} y={y + 3.5} textAnchor={dir === 1 ? 'end' : 'start'} fontSize={9}
+                <text x={x1 + dir * -6} y={y + 10} textAnchor={dir === 1 ? 'end' : 'start'} fontSize={9}
                   fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.src).split(':').pop()}</text>
-                <text x={x2 + dir * 6} y={y + 3.5} textAnchor={dir === 1 ? 'start' : 'end'} fontSize={9}
+                <text x={x2 + dir * 6} y={y + 10} textAnchor={dir === 1 ? 'start' : 'end'} fontSize={9}
                   fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.dst).split(':').pop()}</text>
                 <title>{`RTP ${md.codec} · ${md.packets} 包\n${md.src} → ${md.dst}${(md.observedSrc && (md.observedSrc !== md.src || md.observedDst !== md.dst)) ? `\n${t('mm.observed')}: ${md.observedSrc} → ${md.observedDst}` : ''}\n点击试听该方向音频`}</title>
               </g>

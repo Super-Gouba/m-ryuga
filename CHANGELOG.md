@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.27] — 2026-12-22
+
+### Changed
+- **流序图媒体列独立成列，信令与媒体同一张序列图** —— 之前媒体端点被强行映射进信令生命线，导致"信令一块、媒体一块"。现在媒体端点（IP 与所有 SIP 参与方都不同）独立成右侧"媒体"列，信令参与方在左、媒体端点在右，RTP 行与信令行按时间交织在同一张图上，列等距排布；与某 SIP 同 IP 的不同端口仍归并到同一条生命线。
+- **RTP 端口标签下移到箭头下方两端**，与信令标签错开、更清晰。
+
 ## [1.0.26] — 2026-12-01
 
 ### Fixed

@@ -435,29 +435,20 @@ function callLadder(analyzed, callId) {
     m.sdpDst = eps.find(e => e.port === Number(String(m.dst).split(':')[1]))?.addr;
   }
 
-  // RTP 端点不补成独立参与方：按 dialog 方向映射到 SIP 生命线（Wireshark 风格）
-  // 主叫方向 RTP → 主叫 SIP 线，被叫方向 RTP → 被叫 SIP 线
-  // 同 IP 不同端口（SIP 5060 / RTP 高端口）共用一条竖线
-  const actorIps = new Set(actors.map(a => String(a.label).split(':')[0]));
-  const callerIdx = actors.findIndex(a => a.kind !== 'media');
-  const calleeIdx = actors.length > 1 ? (callerIdx === 0 ? 1 : 0) : 0;
-  const addMediaActor = (addr, dir) => {
-    if (!addr) return;
-    const ip = String(addr).split(':')[0];
-    if (actorIps.has(ip)) return;
-    // 新媒体端点：不补成独立线，而是映射到最近的 SIP 参与方
-    // dir: 0=主叫侧(src), 1=被叫侧(dst)
-    const targetIdx = dir === 0 ? callerIdx : calleeIdx;
-    if (actors[targetIdx]) {
-      // 记录映射：渲染时 idxOfActor 用 observed 地址查找
-      actors[targetIdx].mediaEndpoints = actors[targetIdx].mediaEndpoints || [];
-      actors[targetIdx].mediaEndpoints.push(addr);
-    }
-  };
-  for (const e of eps) { /* SDP 端点不单独补线 */ }
+  // 媒体端点独立成列（Wireshark 风格：信令参与方在左、媒体端点在右），
+  // 使信令与媒体在同一张序列图里按时间交织，而不是分成两块。
+  // 但与某个 SIP 参与方同 IP 的不同端口（SIP 5060 / RTP 高端口）仍归并到同一条生命线。
   for (const m of media) {
-    addMediaActor(m.src, 0);
-    addMediaActor(m.dst, 1);
+    for (const addr of [m.src, m.dst]) {
+      if (!addr) continue;
+      const ip = String(addr).split(':')[0];
+      // 同 IP 归并到已有生命线（SIP 线或已建媒体线）
+      if (actors.some(a => String(a.label).split(':')[0] === ip)) continue;
+      // 新 IP：追加为右侧媒体列
+      if (!actors.some(a => a.label === addr)) {
+        actors.push({ id: addr, label: addr, kind: 'media' });
+      }
+    }
   }
 
   return { actors, lanes, msgs: msgs.map(m => ({ ...m, cls: msgClass(m) })), media };
