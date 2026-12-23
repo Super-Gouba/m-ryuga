@@ -14,7 +14,7 @@ function parseRtp(payload) {
   if (!payload || payload.length < 12) return null;
   const b0 = payload[0];
   const version = b0 >> 6;
-  if (version !== 2) return null;
+  if (version !== 2 || isRtcp(payload)) return null;
   const padding = !!(b0 & 0x20);
   const ext = !!(b0 & 0x10);
   const csrc = b0 & 0x0f;
@@ -39,9 +39,32 @@ function parseRtp(payload) {
   return { version, marker, pt, seq, ts, ssrc, data, payloadLen: data.length, headerLen: off };
 }
 
+// RTP marker + PT 可与 RTCP 类型字节重叠；按完整数据报校验每个 RTCP 分包。
+function isRtcp(payload) {
+  if (!payload || payload.length < 4) return false;
+  for (let off = 0; off < payload.length;) {
+    if (off + 4 > payload.length || payload[off] >> 6 !== 2) return false;
+    const pt = payload[off + 1], count = payload[off] & 31;
+    if (pt < 200 || pt > 207) return false;
+    const size = (payload.readUInt16BE(off + 2) + 1) * 4;
+    const end = off + size;
+    if (end > payload.length) return false;
+    let usable = size;
+    if (payload[off] & 0x20) {
+      const pad = payload[end - 1];
+      if (end !== payload.length || !pad) return false;
+      usable -= pad;
+    }
+    const min = [28 + count * 24, 8 + count * 24, 4 + count * 8, 4 + count * 4, 12, 12, 12, 8][pt - 200];
+    if (usable < min) return false;
+    off = end;
+  }
+  return true;
+}
+
 /** 解析 RTCP（SR/RR 简版） */
 function parseRtcp(payload) {
-  if (!payload || payload.length < 4) return null;
+  if (!isRtcp(payload)) return null;
   const pt = payload[1];
   if (pt === 200 && payload.length >= 28) {
     return { type: 'SR', ssrc: payload.readUInt32BE(4), ntpSec: payload.readUInt32BE(8), ntpFrac: payload.readUInt32BE(12), rtpTs: payload.readUInt32BE(16), pkts: payload.readUInt32BE(20), octets: payload.readUInt32BE(24) };

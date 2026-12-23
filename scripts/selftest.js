@@ -167,6 +167,29 @@ console.log(`合成抓包：${pkts.length} 包 → ${pcapFile}`);
   ok(all.length === pkts.length, `读取包数 ${all.length} === ${pkts.length}`);
   ok(all[0].tsUs > 1e12, `时间戳微秒级 ${all[0].tsUs}`);
 
+  console.log('\n[1b] PCAPNG 混合字节序与跨缓冲区读取');
+  const hex = s => Buffer.from(s.replace(/\s/g, ''), 'hex');
+  const shbLE = hex('0a0d0d0a 1c000000 4d3c2b1a 01000000 ffffffffffffffff 1c000000');
+  const shbBE = hex('0a0d0d0a 0000001c 1a2b3c4d 00010000 ffffffffffffffff 0000001c');
+  // IDB: snaplen=3，if_name 和 if_tsresol 选项均带填充。
+  const idbBE = hex('00000001 00000028 00650000 00000003 00020002 62650000 00090001 8a000000 00000000 00000028');
+  const idbLE = hex('01000000 28000000 01000000 03000000 02000200 6c650000 09000100 03000000 00000000 28000000');
+  const epbBE = hex('00000006 00000024 00000000 00000000 00000400 00000003 00000005 aabbcc00 00000024');
+  const epbLE = hex('06000000 24000000 00000000 00000000 0c000000 03000000 05000000 10111200 24000000');
+  const spbBE = hex('00000003 00000014 00000005 01020300 00000014');
+  // 未知块将 EPB 起点推至缓冲区末尾前 16 字节：头部已读，但正文必须搬移补读。
+  const filler = Buffer.alloc(require('../src/core/pcap/reader').CHUNK - shbBE.length - idbBE.length - 16);
+  filler.writeUInt32BE(0x12345678, 0); filler.writeUInt32BE(filler.length, 4);
+  filler.writeUInt32BE(filler.length, filler.length - 4);
+  const mixedFile = path.join(tmp, 'mixed.pcapng');
+  fs.writeFileSync(mixedFile, Buffer.concat([shbBE, idbBE, filler, epbBE, spbBE, shbLE, idbLE, epbLE]));
+  const mixed = [];
+  for await (const p of readCapture(mixedFile)) mixed.push(p);
+  ok(mixed.length === 3, '混合分节文件读取全部 3 个包');
+  ok(mixed[0]?.ifaceName === 'be' && mixed[0].link === 101 && mixed[0].tsUs === 1e6 && mixed[0].data.equals(hex('aabbcc')), '大端 EPB 跨界补读、二进制时间精度与接口属性');
+  ok(mixed[1]?.link === 101 && mixed[1].data.equals(hex('010203')), 'SPB 使用本节首个接口及 snaplen，排除填充');
+  ok(mixed[2]?.ifaceId === 0 && mixed[2].ifaceName === 'le' && mixed[2].link === 1 && mixed[2].tsUs === 12000 && mixed[2].data.equals(hex('101112')), '新节重置接口并切换为小端及十进制时间精度');
+
   /* ---------- 测试 2：SIP/RTP 解码 ---------- */
   console.log('\n[2] 报文解码');
   const { decodePacket } = require('../src/core/pcap/packets');
@@ -186,6 +209,136 @@ console.log(`合成抓包：${pkts.length} 包 → ${pcapFile}`);
   ok(c.callId === CALL_ID, `Call-ID 匹配`);
   ok(c.summary.fromUser === '1001' || c.summary.fromUser === '1002', `主叫解析 ${c.summary.fromUser}`);
   console.log('  summary:', JSON.stringify(c.summary));
+
+  // 两通相隔 60 秒的呼叫复用同一方向的媒体端口，但 SSRC 不同。
+  const reusedFile = path.join(tmp, 'reused.pcap');
+  const reusedPkts = [];
+  for (let i = 0; i < 2; i++) {
+    const start = (T0 + 60 * i) * 1e6;
+    const invite = sipMsg('INVITE', { 'Content-Type': 'application/sdp' }, SDP_A('10.0.0.1', 20000), { callId: `reuse-${i}` });
+    reusedPkts.push(ethPkt('10.0.0.1', 5060, '10.0.0.2', 5060, invite, start));
+    for (let j = 1; j <= 2 + i; j++) {
+      const packet = rtpPacket(0, 160, silencePayload(160));
+      packet.writeUInt32BE(i + 1, 8);
+      reusedPkts.push(ethPkt('10.0.0.1', 20000, '10.0.0.2', 20002, packet, start + j * 20000));
+    }
+  }
+  fs.writeFileSync(reusedFile, buildPcap(reusedPkts));
+  const reused = await analyzeFile(reusedFile, 'reuse');
+  ok(reused.calls.length === 2, '同四元组的两次呼叫保持独立');
+  for (let i = 0; i < 2; i++) {
+    const id = `reuse-${i}`, start = (T0 + 60 * i) * 1e6;
+    const streams = reused.rtpStreams.filter(s => s.callId === id);
+    const s = streams[0];
+    ok(streams.length === 1 && s.ssrc === i + 1 && s.pktsCount === 2 + i && s.firstUs === start + 20000 && s.lastUs === start + (2 + i) * 20000, `${id} 首扫的 SSRC、包数及时间范围`);
+    const rescanned = await analyzeMedia(reused, id);
+    ok(rescanned.streams.a?.packets === 2 + i && rescanned.streams.a.firstUs === start + 20000, `${id} 媒体重扫不混入另一通话`);
+  }
+
+  // 两通顺次结束、媒体身份完全相同：默认测试也必须拒绝串音。
+  {
+    const frames = [], file = path.join(tmp, 'same-source.pcap');
+    for (let i = 0; i < 2; i++) {
+      const start = (T0 + 60 * i) * 1e6, opts = { callId: `same-${i}` };
+      const signal = (msg, t) => frames.push(ethPkt('10.0.0.1', 5060, '10.0.0.2', 5060, msg, start + t));
+      signal(sipMsg('INVITE', { 'Content-Type': 'application/sdp' }, SDP_A('10.0.0.1', 20000), opts), 0);
+      for (let j = 0; j < i + 2; j++) {
+        const pkt = rtpPacket(0, 160, Buffer.alloc(160, i ? 0x80 : 0x00));
+        pkt.writeUInt16BE(j + 1, 2); pkt.writeUInt32BE(j * 160, 4);
+        frames.push(ethPkt('10.0.0.1', 20000, '10.0.0.2', 20002, pkt, start + (j + 1) * 20000));
+      }
+      signal(sipMsg('BYE', {}, '', { ...opts, cseq: 2 }), 100000);
+      frames.push(ethPkt('10.0.0.2', 5060, '10.0.0.1', 5060, sipMsg(200, {}, '', { ...opts, cseq: 2, ackFor: 'BYE' }), start + 120000));
+    }
+    fs.writeFileSync(file, buildPcap(frames));
+    const data = await analyzeFile(file, 'same-source');
+    const ids = ['same-0', 'same-1'];
+    ok(data.calls.length === 2 && data.stats.rtpPkts === 5, '相同 SSRC 夹具：两通独立呼叫，共五个 RTP 包');
+    const counts = ids.map(id => data.rtpStreams.filter(s => s.callId === id).reduce((n, s) => n + s.pktsCount, 0));
+    ok(counts[0] === 2 && counts[1] === 3, `相同 SSRC 首扫应为 2、3 包，实际 ${counts.join('、')}`);
+    // 单独提供正确的首扫窗口，排除「只是首扫分错」这一解释。
+    const scoped = { ...data, rtpStreams: ids.map((callId, i) => ({ ...data.rtpStreams[0], callId,
+      firstUs: (T0 + i * 60) * 1e6 + 20000, lastUs: (T0 + i * 60) * 1e6 + (i + 2) * 20000 })) };
+    const bothFrames = [...frames];
+    for (const [i, id] of ids.entries()) {
+      const answer = sipMsg(200, { 'Content-Type': 'application/sdp' }, SDP_A('10.0.0.2', 20002), { callId: id });
+      bothFrames.push(ethPkt('10.0.0.2', 5060, '10.0.0.1', 5060, answer, (T0 + i * 60) * 1e6 + 10000));
+    }
+    bothFrames.sort((a, b) => a.tsUs - b.tsUs);
+    const bothFile = path.join(tmp, 'same-source-both.pcap'); fs.writeFileSync(bothFile, buildPcap(bothFrames));
+    const both = await analyzeFile(bothFile, 'both');
+    for (const [i, id] of ids.entries()) {
+      const target = path.join(tmp, `${id}.pcapng`);
+      const { runExport } = require('../src/core/export/exporter');
+      const [single] = await runExport(data, id, [{ type: 'pcapng', outPath: target }], {});
+      ok(single.ok && single.file.packets === 3 && single.file.warning, `${id} 单侧 SDP 只导出三条信令并提示跳过`);
+      const [exported] = await runExport(both, id, [{ type: 'pcapng', outPath: target }], {});
+      const actual = [];
+      for await (const pkt of readCapture(target)) actual.push(pkt);
+      const start = (T0 + i * 60) * 1e6;
+      const expected = bothFrames.filter(p => p.tsUs >= start && p.tsUs <= start + 120000);
+      ok(exported.ok && actual.length === expected.length && actual.every((p, j) => p.tsUs === expected[j].tsUs && p.data.equals(expected[j].frame)), `${id} 导出只含本通信令与 RTP 原帧`);
+      const { streams: { a } } = await analyzeMedia(scoped, id);
+      ok(a?.packets === i + 2 && a.pcm?.length === (i + 2) * 160 && a.pcm.every(v => i ? v > 0 : v < 0),
+        `${id} 重扫应仅包含本通 ${i + 2} 包的样本，实际收到 ${a?.packets ?? 0} 包`);
+    }
+  }
+
+  // 两通同时声明相同端点、同一 SSRC：中间的竞争包不得在重扫时被包围窗口捞回。
+  {
+    const frames = [], start = T0 * 1e6;
+    const signal = (id, method, ms) => frames.push(ethPkt('10.0.0.1', 5060, '10.0.0.2', 5060,
+      sipMsg(method, method === 'INVITE' ? { 'Content-Type': 'application/sdp' } : {}, method === 'INVITE' ? SDP_A('10.0.0.1', 20000) : '', { callId: id }), start + ms * 1000));
+    const media = (ms, byte) => frames.push(ethPkt('10.0.0.1', 20000, '10.0.0.2', 20002, rtpPacket(0, 160, Buffer.alloc(160, byte)), start + ms * 1000));
+    signal('open', 'INVITE', 0); media(20, 0); signal('overlap', 'INVITE', 30); media(40, 128);
+    signal('overlap', 'BYE', 50); media(60, 0); signal('open', 'BYE', 70); media(80, 128);
+    const file = path.join(tmp, 'overlap.pcap'); fs.writeFileSync(file, buildPcap(frames));
+    const data = await analyzeFile(file, 'overlap');
+    ok(data.rtpStreams.filter(s => s.callId).reduce((n, s) => n + s.pktsCount, 0) === 2, '竞争包及 BYE 后的包首扫不归属');
+    const { streams: { a } } = await analyzeMedia(data, 'open');
+    ok(a?.packets === 2 && a.pcm?.every(v => v < 0) && !(await analyzeMedia(data, 'overlap')).streams.a, '竞争包和窗外包不进入任何通话音频');
+  }
+
+  // 同一 IPv6 四元组：两个 SSRC 从相同序号起步，各携带一种 G.711 编码。
+  {
+    const frames = [], start = T0 * 1e6;
+    const v6 = (source, sport, dest, dport, payload) => {
+      const { frame } = ethPkt('0.0.0.1', sport, '0.0.0.2', dport, payload, 0);
+      const ip = Buffer.alloc(40);
+      ip[0] = 0x60; ip[6] = 17; ip[7] = 64; ip.writeUInt16BE(frame.length - 34, 4);
+      for (const [at, end] of [[8, source], [24, dest]]) {
+        ip.writeUInt32BE(0x20010db8, at); ip.writeUInt16BE(end, at + 14);
+      }
+      frame.writeUInt16BE(0x86dd, 12);
+      frames.push({ frame: Buffer.concat([frame.subarray(0, 14), ip, frame.subarray(34)]), tsUs: start + frames.length * 20000 });
+    };
+    for (const [end, id, from] of [[1, 'master', '1001'], [3, 'slave', 'a1001']]) {
+      const sdp = SDP_A(`2001:db8::${end}`, 15000).replaceAll('IN IP4', 'IN IP6');
+      v6(end, 5060, 2, 5060, sipMsg('INVITE', { 'Content-Type': 'application/sdp' }, sdp, { callId: id, from }));
+    }
+    for (const [id, digit] of [['unrelated', '2'], ['slave', '9']]) {
+      const padding = id === 'slave' ? ' '.repeat(4096) + '\r\n' : '';
+      v6(3, 5060, 2, 5060, sipMsg('INFO', {}, `${padding}Signal=${digit}\r\nDuration=120`, { callId: id }));
+    }
+    for (const [pt, ssrc, value] of [[0, 5, 0x80], [8, 6, 0x55]]) {
+      const pkt = rtpPacket(pt, 160, Buffer.alloc(160, value));
+      pkt.writeUInt16BE(1, 2); pkt.writeUInt32BE(ssrc, 8);
+      v6(2, 15002, 1, 15000, pkt);
+    }
+    const file = path.join(tmp, 'multi-source-v6.pcap');
+    fs.writeFileSync(file, buildPcap(frames));
+    const parsed = await analyzeFile(file, 'v6');
+    const result = await analyzeMedia(parsed, 'master');
+    const pcm = result.streams.b?.pcm;
+    const decode = (codec, value) => require('../src/core/media/decoders').getDecoder(codec).decode(Buffer.from([value]))[0];
+    ok(pcm?.length === 320 && pcm.slice(0, 160).every(v => v === decode('PCMU', 0x80)) && pcm.slice(160).every(v => v === decode('PCMA', 0x55)), '同向不同 SSRC / PT：逐样本验证 μ 律和 A 律解码，没有串入反向');
+    ok(!result.streams.a && result.streams.b?.lost === 0 && result.streams.b?.packets === 2, '两个独立序列空间仍属于一条 B2A 媒体轨');
+    const mediaRows = callLadder(parsed, 'master').media;
+    ok(mediaRows.length === 2 && mediaRows.every(m => m.sdpDst === '2001:db8::1:15000'), 'IPv6 同端口两个 SDP 主机：精确回映射压缩地址');
+    const { scanCallDtmf } = require('../src/core/analysis/pipeline');
+    const events = await scanCallDtmf(parsed, 'master');
+    ok([result.dtmf, events].every(list => list.map(e => e.digit).join('') === '9'), '媒体与流序图均保留副腿 INFO，排除同源同时间窗口的无关通话');
+  }
 
   /* ---------- 测试 4：体检 ---------- */
   console.log('\n[4] 体检');
@@ -234,6 +387,12 @@ console.log(`合成抓包：${pkts.length} 包 → ${pcapFile}`);
   ], { maskUser: true, maskIp: false }, null, null);
   ok(results.every(r => r.ok), `导出全部成功 ${results.map(r => r.type).join('/')}`);
   ok(fs.existsSync(path.join(outDir, 'r.html')), `HTML 报告存在`);
+
+  const exportedPath = path.join(outDir, 'x.pcapng');
+  ok(fs.readFileSync(exportedPath).subarray(0, 28).equals(shbLE), '导出 SHB 逐字节符合小端 PCAPNG 1.0');
+  const exported = [];
+  for await (const p of readCapture(exportedPath)) exported.push(p);
+  ok(exported.length === pkts.length && exported.every((p, i) => p.link === 1 && p.tsUs === pkts[i].tsUs && p.data.equals(pkts[i].frame)), '导出文件回读：全部关联包的内容、时间戳与链路类型一致');
 
   console.log('\n[9] 文本信令日志');
   const { parseSipTextLog } = require('../src/core/parse/textlog');

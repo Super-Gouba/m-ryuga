@@ -1,0 +1,77 @@
+// Run with: node --test scripts/test-live-save.js
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { EventEmitter } = require('node:events');
+const cp = require('node:child_process');
+
+test('live save preserves all volumes across cancellation, copy failure and retry', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'live-save-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dest = path.join(root, 'out');
+  fs.mkdirSync(dest);
+  const dialog = {};
+  const electron = require.resolve('electron');
+  require.cache[electron] = { exports: { dialog } };
+  const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), kill() {} });
+  t.mock.method(cp, 'execSync', () => __filename);
+  t.mock.method(cp, 'spawn', () => child);
+  const handlers = {};
+  require('../src/main/live').registerLiveIpc({ handle: (key, fn) => { handlers[key] = fn; } }, () => {}, () => ({ id: 1, ac: new AbortController() }), () => {}, () => root);
+  const { jobId, dir } = await handlers['live:start'](null, { mode: 'multi' });
+  const call = name => handlers['live:' + name](null, { jobId });
+  const names = ['capture_00001.pcapng', 'capture_00002.pcapng'];
+  for (const name of names) fs.writeFileSync(path.join(dir, name), name);
+  assert.equal((await call('save')).ok, false);
+  child.emit('exit', 0);
+  dialog.showOpenDialog = async () => {
+    assert.equal((await call('discard')).ok, false);
+    return { canceled: true };
+  };
+  assert.equal((await call('save')).canceled, true);
+  dialog.showOpenDialog = async () => ({ filePaths: [dir] });
+  assert.equal((await call('save')).ok, false);
+  dialog.showOpenDialog = async () => ({ filePaths: [dest] });
+  const copy = fs.promises.copyFile.bind(fs.promises);
+  const fault = t.mock.method(fs.promises, 'copyFile', async (src, ...args) => {
+    if (src.endsWith(names[1])) throw new Error('injected write error');
+    return copy(src, ...args);
+  });
+  assert.equal((await call('save')).ok, false);
+  assert.deepEqual(fs.readdirSync(dest), []);
+  for (const name of names) assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), name);
+  fault.mock.restore();
+  const rename = fs.promises.rename.bind(fs.promises);
+  let failPublish = true;
+  const publish = t.mock.method(fs.promises, 'rename', async (stage, final) => {
+    assert.match(path.basename(stage), /^\.incomplete-/);
+    assert.deepEqual(fs.readdirSync(dest), [path.basename(stage)]);
+    assert.deepEqual(fs.readdirSync(stage).sort(), names);
+    assert.equal(path.dirname(final), dest);
+    assert.match(path.basename(final), /^live-/);
+    if (failPublish) throw new Error('injected publish error');
+    return rename(stage, final);
+  });
+  assert.equal((await call('save')).ok, false);
+  assert.deepEqual(fs.readdirSync(dest), []);
+  failPublish = false;
+  const saved = await call('save');
+  assert.equal(saved.ok, true);
+  assert.equal(publish.mock.callCount(), 2);
+  publish.mock.restore();
+  assert.equal(saved.count, 2);
+  assert.equal(saved.size, names.join('').length);
+  fs.unlinkSync(path.join(dir, names[1]));
+  const single = path.join(dest, 'single.pcapng');
+  dialog.showSaveDialog = async () => ({ filePath: single });
+  const cleanup = t.mock.method(fs.promises, 'rmdir', async () => { throw new Error('injected cleanup error'); });
+  assert.deepEqual(await call('save'), { ok: true, path: single, count: 1, size: names[0].length });
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.equal(fs.readFileSync(single, 'utf8'), names[0]);
+  cleanup.mock.restore();
+  await call('discard');
+  for (const name of names) assert.equal(fs.readFileSync(path.join(saved.path, name), 'utf8'), name);
+  assert.equal(fs.existsSync(dir), false);
+});

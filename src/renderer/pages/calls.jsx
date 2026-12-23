@@ -277,6 +277,7 @@ function OverviewTab({ call, msgs, sel }) {
   const proto = [
     [t('proto.sip'), stats.sipPkts || 0, 'var(--sig-inv)'],
     [t('proto.rtp'), stats.rtpPkts || 0, 'var(--orange)'],
+    ['RTCP', stats.rtcpPkts || 0, 'var(--line2)'],
     [t('proto.other'), stats.otherPkts || 0, 'var(--line2)']
   ];
 
@@ -603,11 +604,12 @@ function LadderDiagram({ data, rows, pick, onPick }) {
 
         {actors.map((a, i) => {
           const label = String(a.label);
-          const host = label.split(':')[0];
+          const host = endpointParts(label).host;
           const boxW = Math.min(ACTOR_W - 20, 200);
           const isMedia = a.kind === 'media';
           return (
             <g key={i}>
+              <title>{label}</title>
               <rect x={actorX(i) - boxW / 2} y={8} width={boxW} height={50} rx={8}
                 fill={isMedia ? 'var(--accent-soft)' : 'var(--bg2)'}
                 stroke={isMedia ? 'var(--accent-line)' : 'var(--line2)'} />
@@ -686,10 +688,10 @@ function LadderDiagram({ data, rows, pick, onPick }) {
                   {`RTP (${md.codec}) · ${md.packets} 包`}
                 </text>
                 <text x={x1 + dir * -6} y={y + 10} textAnchor={dir === 1 ? 'end' : 'start'} fontSize={9}
-                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.src).split(':').pop()}</text>
+                  fill="var(--fg3)" fontFamily="var(--font-mono)">{endpointParts(md.src).port}</text>
                 <text x={x2 + dir * 6} y={y + 10} textAnchor={dir === 1 ? 'start' : 'end'} fontSize={9}
-                  fill="var(--fg3)" fontFamily="var(--font-mono)">{String(md.dst).split(':').pop()}</text>
-                <title>{`RTP ${md.codec} · ${md.packets} 包\n${md.src} → ${md.dst}${(md.observedSrc && (md.observedSrc !== md.src || md.observedDst !== md.dst)) ? `\n${t('mm.observed')}: ${md.observedSrc} → ${md.observedDst}` : ''}\n点击试听该方向音频`}</title>
+                  fill="var(--fg3)" fontFamily="var(--font-mono)">{endpointParts(md.dst).port}</text>
+                <title>{`RTP ${md.codec} · ${md.packets} 包\n${rtpAddressLines(md)}\n点击试听该方向音频`}</title>
               </g>
             );
           }
@@ -728,13 +730,25 @@ function LadderDiagram({ data, rows, pick, onPick }) {
   );
 }
 
+function endpointParts(addr) {
+  const label = String(addr || '');
+  const match = /^(.*):(\d+)$/.exec(label);
+  return match ? { host: match[1].replace(/^\[|\]$/g, ''), port: match[2] } : { host: label, port: '' };
+}
+
+function rtpAddressLines(md) {
+  const observed = `${t('mm.observed')}: ${md.src} → ${md.dst}`;
+  return (md.sdpSrc && md.sdpSrc !== md.src) || (md.sdpDst && md.sdpDst !== md.dst)
+    ? `${observed}\nSDP: ${md.sdpSrc || '—'} → ${md.sdpDst || '—'}` : observed;
+}
+
 function idxOfActor(actors, addr, fallback) {
   if (!addr) return fallback;
   const exact = actors.findIndex(a => a.label === addr);
   if (exact >= 0) return exact;
   // 同一 IP 的不同端口归属同一生命线（SIP 5060 与 RTP 高端口共用一条线，Wireshark 风格）
-  const ip = String(addr).split(':')[0];
-  const byIp = actors.findIndex(a => String(a.label).split(':')[0] === ip);
+  const ip = endpointParts(addr).host;
+  const byIp = actors.findIndex(a => endpointParts(a.label).host === ip);
   if (byIp >= 0) return byIp;
   // 媒体端点映射：SBC/B2BUA 场景 RTP 端点 IP 与 SIP 完全不同
   // 通过 mediaEndpoints 数组反向查找归属的生命线
@@ -1062,7 +1076,7 @@ function rawText(m) {
 function MsgsTab({ data, rows, pick, onPick }) {
   const [q, setQ] = useState('');
   const kw = q.trim().toLowerCase();
-  const list = rows.map((r, i) => ({ r, i, no: i + 1 })).filter(({ r }) => {
+  const list = rows.filter(r => r.type === 'sip' || r.type === 'dtmf').map((r, i) => ({ r, no: i + 1 })).filter(({ r }) => {
     if (!kw) return true;
     if (r.type === 'sip') return (data.msgs[r.idx].startLine || '').toLowerCase().includes(kw) || (data.msgs[r.idx].callId || '').toLowerCase().includes(kw);
     const d = data.dtmf[r.idx];
@@ -1838,7 +1852,11 @@ function ExportTab({ sel }) {
       if (active.wav) list.push({ type: 'wav', outPath: outDir });
       if (active.report) list.push({ type: 'report', outPath: `${outDir}/report_${safe}.html` });
       const res = await api.exportRun({ fileId: sel.fileId, callId: sel.callId, items: list, opts: { maskUser, maskIp } });
-      if (res.ok) { setResults(res.results); showToast('ok', t('export.done')); }
+      if (res.ok) {
+        setResults(res.results);
+        if (res.results.some(r => r.file?.warning)) showToast('warn', '导出有警告，请查看导出结果');
+        else showToast('ok', t('export.done'));
+      }
       else showToast('err', res.error);
     } finally { setBusy(false); }
   };
@@ -1883,8 +1901,11 @@ function ExportTab({ sel }) {
                 {results.map((r, i) => (
                   <tr key={i}>
                     <td>{{ pcapng: 'PCAPNG 报文', wav: 'WAV 音频', report: 'HTML 报告' }[r.type] || r.type}</td>
-                    <td>{r.ok ? <span className="badge ok">成功</span> : <span className="badge err">失败</span>}</td>
-                    <td style={{ color: 'var(--fg3)', fontSize: 11.5 }}>{r.ok ? (r.file?.path || r.file?.files?.join(', ') || '') : r.error}</td>
+                    <td>{!r.ok ? <span className="badge err">失败</span> : r.file?.warning ? <span className="badge warn">有警告</span> : <span className="badge ok">成功</span>}</td>
+                    <td style={{ color: 'var(--fg3)', fontSize: 11.5 }}>
+                      {r.file?.warning && <div role="status" style={{ color: 'var(--fg)', whiteSpace: 'normal' }}>{r.file.warning}</div>}
+                      {r.ok ? (r.file?.path || r.file?.files?.join(', ') || '') : r.error}
+                    </td>
                     <td>{r.ok && r.file?.path && <button className="btn sm ghost" onClick={() => api.showInFolder(r.file.path)}>打开目录</button>}</td>
                   </tr>
                 ))}

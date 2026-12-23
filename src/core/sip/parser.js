@@ -2,6 +2,8 @@
 
 const KNOWN_SIP_METHODS = ['INVITE', 'ACK', 'BYE', 'CANCEL', 'REGISTER', 'OPTIONS', 'INFO', 'PRACK', 'UPDATE', 'REFER', 'SUBSCRIBE', 'NOTIFY', 'MESSAGE', 'PUBLISH'];
 
+const COMPACT_HEADERS = { 'call-id': 'i', from: 'f', to: 't', via: 'v', contact: 'm', subject: 's', 'content-type': 'c', 'refer-to': 'r', 'referred-by': 'b', event: 'o', 'session-expires': 'x' };
+
 /**
  * 解析 UDP/TCP 载荷为 SIP 消息。
  * 返回 { isSip, kind: 'request'|'response'|null, method, cseq, callId, from, to, fromUser, toUser,
@@ -54,7 +56,7 @@ function parseSip(payload, { srcIp, sport, dstIp, dport } = {}) {
 
   const get = (name) => {
     const n = name.toLowerCase();
-    const h = hdrs.find(([k]) => k.toLowerCase() === n);
+    const h = hdrs.find(([k]) => k.toLowerCase() === n || k.toLowerCase() === COMPACT_HEADERS[n]);
     return h ? h[1] : '';
   };
   const getAll = (name) => {
@@ -62,7 +64,7 @@ function parseSip(payload, { srcIp, sport, dstIp, dport } = {}) {
     return hdrs.filter(([k]) => k.toLowerCase() === n).map(([, v]) => v);
   };
 
-  const callId = get('Call-ID') || get('i');
+  const callId = get('Call-ID');
   if (!callId) return { isSip: true, kind, malformed: true, startLine, method, status, reason, callId: '', hdrs, body };
 
   let cseqNum = 0, cseqMethod = method;
@@ -81,8 +83,8 @@ function parseSip(payload, { srcIp, sport, dstIp, dport } = {}) {
     const um = uri.match(/^([a-zA-Z]+):(?:([^;@]*)@)?([^;:]+)(?::(\d+))?/);
     return { disp, uri, user: um ? decodeUser(um[2] || '') : '', host: um ? um[3] : '', port: um && um[4] ? parseInt(um[4]) : null, params: uri.split(';').slice(1) };
   };
-  const from = parseAddr(get('From') || get('f'));
-  const to = parseAddr(get('To') || get('t'));
+  const from = parseAddr(get('From'));
+  const to = parseAddr(get('To'));
 
   // SDP
   let sdp = null;

@@ -1,8 +1,10 @@
 // M-Ryuga — 通话聚合引擎：将 SIP 消息 + RTP 流聚合成通话（dialog）模型
 // 设计参考：Wireshark VoIP Calls / 文档旧版 Call-ID 聚合 + SDP 端点反查 + 方向判定兜底
 
-const { parseRtp } = require('../rtp/parser');
+const { ipKey } = require('../parse/textlog');
+const { parseRtp, parseRtcp } = require('../rtp/parser');
 const { RtpStream } = require('../media/assembler');
+const { extractSipInfoDtmf } = require('../media/dtmf');
 
 /**
  * CallAnalyzer：单文件分析上下文。
@@ -13,9 +15,10 @@ class CallAnalyzer {
     this.fileId = fileId;
     this.calls = new Map();          // callId -> call
     this.sipMsgs = [];               // 全部 SIP 消息（内存压缩存储：仅必要字段）
+    this.currentSources = new Map(); // 定向四元组 + SSRC → 最近的归属分段
     this.rtpStreams = new Map();     // flowKey -> RtpStream
     this.sdpEndpoints = [];          // SDP 媒体端点 { callId, ip, port, dir, tsUs }
-    this.stats = { totalPkts: 0, sipPkts: 0, rtpPkts: 0, otherPkts: 0, bytes: 0, firstUs: null, lastUs: null };
+    this.stats = { totalPkts: 0, sipPkts: 0, rtpPkts: 0, rtcpPkts: 0, otherPkts: 0, bytes: 0, firstUs: null, lastUs: null };
     this._tcpReasm = new Map();      // TCP SIP 重组： "src>dst" -> { buf, startUs }
   }
 
@@ -30,23 +33,23 @@ class CallAnalyzer {
     const isTcp = dec.proto === 'TCP';
 
     // SIP 端口启发式 + 内容嗅探
-    let sipPayload = null;
+    let sipPayloads = [];
     if (isUdp && dec.payload.length > 0) {
-      if (looksSipUdp(dec.payload)) sipPayload = dec.payload;
+      if (looksSipUdp(dec.payload)) sipPayloads.push(dec.payload);
     } else if (isTcp && dec.payload.length > 0) {
-      // TCP 重组（简化：按流缓冲，遇 CRLFCRLF 分帧）
-      sipPayload = this._tcpFeed(dec, tsUs);
+      sipPayloads = this._tcpFeed(dec, tsUs);
     }
 
-    if (sipPayload) {
+    let sawSip = false;
+    for (const sipPayload of sipPayloads) {
       const { parseSip } = require('../sip/parser');
       const msg = parseSip(sipPayload, { srcIp: dec.srcIp, sport: dec.sport, dstIp: dec.dstIp, dport: dec.dport });
       if (msg && msg.isSip) {
-        s.sipPkts++;
+        sawSip = true;
         this._onSip(tsUs, msg, meta);
-        return;
       }
     }
+    if (sawSip) { s.sipPkts++; return; }
 
     // RTP 判定：UDP + 长度 >= 12 + version=2，且 (端口范围或已知 SDP 端点)
     if (isUdp && dec.payload.length >= 12) {
@@ -57,6 +60,7 @@ class CallAnalyzer {
         return;
       }
     }
+    if (isUdp && parseRtcp(dec.payload)) { s.rtcpPkts++; return; }
     s.otherPkts++;
   }
 
@@ -65,21 +69,36 @@ class CallAnalyzer {
     let st = this._tcpReasm.get(key);
     if (!st || dec.tcpSyn) { st = { buf: Buffer.alloc(0), tsUs, seq: dec.tcpSeq }; this._tcpReasm.set(key, st); }
     st.buf = Buffer.concat([st.buf, dec.payload]);
-    // 找 CRLFCRLF 分帧
-    const idx = st.buf.indexOf('\r\n\r\n');
-    if (idx < 0) {
-      if (st.buf.length > 65536) this._tcpReasm.delete(key); // 防爆
-      return null;
+    const frames = [];
+    while (st.buf.length) {
+      if (!st.frameEnd) {
+        const idx = st.buf.indexOf('\r\n\r\n');
+        if (idx < 0) {
+          if (st.buf.length > 65536) this._tcpReasm.delete(key);
+          break;
+        }
+        const header = st.buf.toString('latin1', 0, idx).replace(/\r\n[ \t]+/g, ' ');
+        const length = /^(?:Content-Length|l)[ \t]*:([^\r\n]*)/im.exec(header);
+        const value = length ? length[1].trim() : '0';
+        if (!/^\d+$/.test(value) || Number(value) > 16 * 1024 * 1024) {
+          this._tcpReasm.delete(key);
+          break;
+        }
+        st.frameEnd = idx + 4 + Number(value);
+      }
+      if (st.buf.length < st.frameEnd) break;
+      frames.push(st.buf.subarray(0, st.frameEnd));
+      st.buf = st.buf.subarray(st.frameEnd);
+      st.frameEnd = 0;
     }
-    const frame = st.buf.slice(0, idx + 4);
-    st.buf = st.buf.slice(idx + 4);
-    return frame;
+    if (!st.buf.length) this._tcpReasm.delete(key);
+    return frames;
   }
 
   _isLikelyRtp(dec, rtp) {
     // 已知 SDP 端点 → 高置信
     for (const ep of this.sdpEndpoints) {
-      if ((dec.sport === ep.port || dec.dport === ep.port) && (dec.srcIp === ep.ip || dec.dstIp === ep.ip)) return true;
+      if ((dec.sport === ep.port || dec.dport === ep.port) && (ipKey(dec.srcIp) === ep.hostKey || ipKey(dec.dstIp) === ep.hostKey)) return true;
     }
     const p = dec.sport;
     // RFC5766 常用范围 + 16384-32768 常见软交换范围
@@ -110,6 +129,9 @@ class CallAnalyzer {
       hdrs: (msg.hdrs || []).slice(0, 48).map(([k, v]) => [k, String(v).length > 512 ? String(v).slice(0, 512) + '…' : String(v)]),
       body: typeof msg.body === 'string' && msg.body.length ? msg.body.slice(0, 4096) : null
     };
+    if (msg.method === 'INFO' && msg.body?.length > 4096) {
+      [rec.infoDtmf] = extractSipInfoDtmf([{ tsUs, body: msg.body }]);
+    }
     this.sipMsgs.push(rec);
 
     // 通话记录
@@ -132,6 +154,9 @@ class CallAnalyzer {
       this.calls.set(msg.callId, call);
     }
     call.msgs.push(rec);
+    if (['BYE', 'CANCEL'].includes(msg.method) || ['BYE', 'CANCEL'].includes(msg.cseqMethod)) {
+      call.mediaEndUs = Math.min(call.mediaEndUs ?? Infinity, tsUs);
+    }
     call.lastUs = Math.max(call.lastUs, tsUs);
     if (!call.fromUser && msg.from.user) call.fromUser = msg.from.user;
     if (!call.toUser && msg.to.user) call.toUser = msg.to.user;
@@ -140,11 +165,12 @@ class CallAnalyzer {
     if (msg.contentType && msg.contentType.toLowerCase().includes('sdp') && msg.body) {
       const { parseSdp } = require('../sip/parser');
       const sdp = parseSdp(msg.body);
-      if (sdp && sdp.connection) {
-        const cIp = (sdp.connection.match(/IN IP4 (\S+)/) || [])[1];
+      if (sdp) {
         for (const m of sdp.media) {
-          if (m.type === 'audio') {
+          if (m.type === 'audio' && (m.connection || sdp.connection)) {
+            const cIp = ((m.connection || sdp.connection).match(/^IN\s+IP[46]\s+(\S+)/i) || [])[1];
             const ep = { callId: msg.callId, ip: cIp || msg.srcIp, port: m.port, dir: m.direction || 'sendrecv', tsUs, fromTag: msg.fromTag, rtpmaps: m.rtpmaps, ptime: m.ptime, codecs: Object.values(m.rtpmaps).map(r => r.name).concat(m.formats.split(' ')) };
+            ep.hostKey = ipKey(ep.ip);
             this.sdpEndpoints.push(ep);
             call.sdp.push(ep);
           }
@@ -154,51 +180,54 @@ class CallAnalyzer {
   }
 
   _onRtp(tsUs, dec, rtp, meta) {
-    const key = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
-    let stream = this.rtpStreams.get(key);
-    if (!stream) {
-      stream = new RtpStream(key, null);
+    const flow = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
+    const key = `${flow}#${rtp.ssrc}`;
+    const ep = this._matchEndpoint(dec, tsUs, flow, rtp.ssrc);
+    let stream = this.currentSources.get(key);
+    if (!stream || stream.callId !== (ep?.callId ?? null)) {
+      stream = new RtpStream(flow, null);
+      stream.ssrc = rtp.ssrc;
       stream.srcIp = dec.srcIp; stream.sport = dec.sport;
       stream.dstIp = dec.dstIp; stream.dport = dec.dport;
       stream.firstUs = tsUs;
-      this.rtpStreams.set(key, stream);
+      stream.lastUs = tsUs;
+      stream.callId = ep?.callId ?? null;
+      const segment = this.rtpStreams.size;
+      this.rtpStreams.set(segment, stream);
+      this.currentSources.set(key, stream);
+      if (ep) this.calls.get(ep.callId).rtpStreams.add(segment);
     }
-    // 该方向上最近的 SDP 归属：根据 5 元组与 SDP 端点匹配 callId
-    const ep = this._matchEndpoint(dec);
-    if (ep) stream.callId = ep.callId;
-    stream.lastUs = tsUs;
-    stream.addRtp(tsUs, rtp, ep ? ep.rtpmaps : null);
-    if (ep) this.calls.get(ep.callId)?.rtpStreams.add(key);
+    stream.firstUs = Math.min(stream.firstUs, tsUs);
+    stream.lastUs = Math.max(stream.lastUs, tsUs);
+    stream.addRtp(tsUs, rtp, ep?.rtpmaps);
   }
 
-  _matchEndpoint(dec) {
-    // 精确端口匹配优先
+  _matchEndpoint(dec, tsUs, flow, ssrc) {
+    const matches = new Map();
     for (const ep of this.sdpEndpoints) {
-      if (ep.port === dec.dport && ep.ip === dec.dstIp) return ep;
-      if (ep.port === dec.sport && ep.ip === dec.srcIp) return ep;
+      if (ep.tsUs > tsUs || tsUs >= (this.calls.get(ep.callId).mediaEndUs ?? Infinity)) continue;
+      if ((ep.port === dec.dport && ep.hostKey === ipKey(dec.dstIp)) || (ep.port === dec.sport && ep.hostKey === ipKey(dec.srcIp))) {
+        if (!matches.has(ep.callId) || ep.tsUs >= matches.get(ep.callId).tsUs) matches.set(ep.callId, ep);
+      }
     }
-    return null;
+    if (matches.size > 1) {
+      // 新 offer 与新 SSRC 同时出现时，保留先前已独立绑定的不同 SSRC；同源竞争不猜测。
+      const latest = Math.max(...Array.from(matches.values(), ep => ep.tsUs));
+      for (const [id, ep] of matches) {
+        if (ep.tsUs === latest) continue;
+        const prior = Array.from(this.calls.get(id).rtpStreams, k => this.rtpStreams.get(k)).filter(s => s.key === flow);
+        if (prior.length && prior.every(s => s.ssrc !== ssrc && s.lastUs < latest)) matches.delete(id);
+      }
+    }
+    return matches.size === 1 ? matches.values().next().value : null;
   }
 
   /** 聚合收尾：把 RTP 流按 callId 归属并双向配对 */
   finalize() {
-    // 未匹配到 SDP 的 RTP 流：按时间窗口就近归属
-    for (const [key, stream] of this.rtpStreams) {
-      if (!stream.callId) {
-        // 找 firstTsUs 前后 5s 内有 SDP/信令活动的通话
-        let best = null, bestDist = Infinity;
-        for (const call of this.calls.values()) {
-          for (const ep of call.sdp) {
-            const d = Math.abs(ep.tsUs - stream.firstUs);
-            if (d < bestDist && d < 30e6) { bestDist = d; best = call; }
-          }
-        }
-        if (best) { stream.callId = best.callId; best.rtpStreams.add(key); }
-      }
-    }
     // SBC leg 配对：同一通通话在 SBC 两侧产生两个 dialog（Call-ID 不同），
     // 通常表现为：被叫号码相同、主叫号码差一个 'a' 前缀（SBC 加的 A-leg 标记）、
     // 时间戳相差 < 3s。把它们合并成一通。
+    for (const ep of this.sdpEndpoints) ep.endUs = this.calls.get(ep.callId).mediaEndUs;
     this._mergeSbcLegs();
     // 为每路流确定方向（基于通话内 SDP 的 fromTag）
     for (const call of this.calls.values()) {
@@ -244,7 +273,7 @@ class CallAnalyzer {
         const bTo = norm(b.toUser);
         if (!bFrom || !bTo) continue;
         // 规则 1：主叫号码去 'a' 前缀后相同
-        if (aFrom !== bFrom) continue;
+        if (aFrom !== bFrom || !((a.fromUser === 'a' + b.fromUser) || (b.fromUser === 'a' + a.fromUser))) continue;
         // 规则 2：被叫号码相同
         if (aTo !== bTo) continue;
         // 规则 3：时间差 < 3s
@@ -282,14 +311,15 @@ class CallAnalyzer {
   _guessDir(call, stream, ep0) {
     // ep0 是主叫侧 offer：SDP 声明的是主叫的接收地址
     // 发往 (ep0.ip, ep0.port) = 被叫→主叫（B2A）；其余（源自主叫端点）= 主叫→被叫（A2B）
-    if (stream.dstIp === ep0.ip && stream.dport === ep0.port) return 'B2A';
+    if (ipKey(stream.dstIp) === ep0.hostKey && stream.dport === ep0.port) return 'B2A';
     return 'A2B';
   }
 }
 
 function looksSipUdp(payload) {
-  if (payload.length < 16) return false;
-  const head = payload.slice(0, 64).toString('latin1');
+  if (payload.length < 16 || payload[0] < 65 || payload[0] > 90) return false;
+  // parseSip 接受最长 4096 字节的起始行，另留 CRLF 两字节。
+  const head = payload.slice(0, 4098).toString('latin1');
   if (/^SIP\/2\.0 \d{3}/.test(head)) return true;
   const m = head.match(/^([A-Z]+) \S+ SIP\/2\.0\r?\n/);
   if (m) {

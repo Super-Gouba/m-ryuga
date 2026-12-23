@@ -68,7 +68,7 @@ function dumpcapInterfaces(dumpcapPath) {
 const DIGITS = '0123456789*#ABCD';
 
 /** 解析当前正在写入的抓包文件，产出实时速览（遇到不完整记录即停止） */
-async function quickPreview(filePath) {
+async function quickPreview(filePath, signal) {
   const { readCapture } = require('../core/pcap/reader');
   const { decodePacket } = require('../core/pcap/packets');
   const { parseSip } = require('../core/sip/parser');
@@ -76,7 +76,7 @@ async function quickPreview(filePath) {
   const res = { packets: 0, sip: 0, rtp: 0, dtmf: [], calls: [] };
   const calls = new Map();
   try {
-    for await (const p of readCapture(filePath)) {
+    for await (const p of readCapture(filePath, signal)) {
       res.packets++;
       let dec;
       try { dec = decodePacket(p.data, p.link); } catch { continue; }
@@ -202,8 +202,9 @@ function registerLiveIpc(ipcMain, send, newTask, finishTask, getUserData) {
     const { id, ac } = newTask('实时抓包');
     const jobId = `L${++jobSeq}`;
     // 先写临时目录：不落用户目录，停止后再决定保存或丢弃
-    const tmpDir = path.join(getUserData(), 'live-tmp', jobId);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpRoot = path.join(getUserData(), 'live-tmp');
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(tmpRoot, `${jobId}-`));
 
     const idxs = Array.isArray(cfg.ifIdxs) && cfg.ifIdxs.length ? cfg.ifIdxs.slice(0, 8) : [cfg.ifIdx ?? 0];
     if (idxs.length > 8) return { ok: false, error: '最多同时抓取 8 张网卡' };
@@ -221,11 +222,18 @@ function registerLiveIpc(ipcMain, send, newTask, finishTask, getUserData) {
     const job = { jobId, taskId: id, child, dir: tmpDir, startedAt: Date.now(), cfg, stopped: false, files: [], snapshot: null };
     LIVE_JOBS.set(jobId, job);
 
+    const previewController = new AbortController();
+    job.finalPreviewController = new AbortController();
+    const stopPreview = () => {
+      clearTimeout(job.timer);
+      previewController.abort();
+    };
+    job.stopPreview = stopPreview;
     child.stderr.on('data', d => { send('live:log', { jobId, line: d.toString().trim() }); });
     child.on('exit', code => {
       job.exitCode = code;
       job.stopped = true;
-      if (job.timer) clearInterval(job.timer);
+      stopPreview();
       finishTask(id, code === 0 ? 'done' : 'stopped');
       send('live:stopped', { jobId, code, files: captureFiles(job.dir), totalBytes: dirSize(job.dir) });
     });
@@ -233,14 +241,24 @@ function registerLiveIpc(ipcMain, send, newTask, finishTask, getUserData) {
 
     // 每 2 秒解析临时文件 → 推送实时速览
     const tick = async () => {
-      if (job.stopped) return;
+      const { signal } = previewController;
+      if (signal.aborted) return;
       const files = captureFiles(job.dir);
       job.files = files;
-      const size = dirSize(job.dir);
+      const size = files.reduce((sum, f) => sum + f.size, 0);
+      const latest = files[files.length - 1];
       let preview = null;
-      if (size < 300 * 1024 * 1024 && files.length) {
-        try { preview = await quickPreview(files[files.length - 1].file); } catch { preview = null; }
+      if (size < 300 * 1024 * 1024 && latest) {
+        if (latest.file === job.previewFile?.file && latest.size === job.previewFile.size) {
+          preview = job.snapshot?.preview;
+        } else {
+          job.pendingPreview = quickPreview(latest.file, signal);
+          try { preview = await job.pendingPreview; } catch { preview = null; }
+          job.pendingPreview = null;
+        }
       }
+      if (signal.aborted) return;
+      job.previewFile = preview ? latest : null;
       const snap = {
         jobId,
         uptimeSec: Math.round((Date.now() - job.startedAt) / 1000),
@@ -250,9 +268,9 @@ function registerLiveIpc(ipcMain, send, newTask, finishTask, getUserData) {
       };
       job.snapshot = snap;
       send('live:snapshot', snap);
+      job.timer = setTimeout(tick, 2000);
     };
-    job.timer = setInterval(tick, 2000);
-    setTimeout(tick, 700);
+    job.timer = setTimeout(tick, 700);
     return { ok: true, jobId, dir: tmpDir };
   });
 
@@ -262,11 +280,18 @@ function registerLiveIpc(ipcMain, send, newTask, finishTask, getUserData) {
     try { job.child.kill(); } catch { /* 忽略 */ }
     // 等 dumpcap 落盘
     for (let i = 0; i < 40 && !job.stopped; i++) await new Promise(r => setTimeout(r, 100));
+    if (!job.stopped) return { ok: false, error: '抓包进程尚未退出，请稍后重试停止' };
+    await job.pendingPreview?.catch(() => {});
     const files = captureFiles(job.dir);
-    const totalBytes = dirSize(job.dir);
-    let preview = job.snapshot?.preview || null;
-    if (!preview && files.length && totalBytes < 300 * 1024 * 1024) {
-      try { preview = await quickPreview(files[files.length - 1].file); } catch { /* 忽略 */ }
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    const latest = files[files.length - 1];
+    let preview = null;
+    if (latest && totalBytes < 300 * 1024 * 1024) {
+      if (latest.file === job.previewFile?.file && latest.size === job.previewFile.size) preview = job.snapshot.preview;
+      else {
+        job.finalPreview ||= quickPreview(latest.file, job.finalPreviewController.signal);
+        try { preview = await job.finalPreview; } catch { /* 忽略 */ }
+      }
     }
     return { ok: true, jobId, files, totalBytes, preview };
   });
@@ -275,26 +300,60 @@ function registerLiveIpc(ipcMain, send, newTask, finishTask, getUserData) {
   ipcMain.handle('live:save', async (_e, { jobId }) => {
     const job = LIVE_JOBS.get(jobId);
     if (!job) return { ok: false, error: '任务不存在' };
-    const files = captureFiles(job.dir);
-    if (!files.length) return { ok: false, error: '没有可保存的数据（未捕获到报文）' };
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const res = await dialog.showSaveDialog({
-      title: '保存抓包文件',
-      defaultPath: path.join(getUserData(), 'captures', `live-${stamp}.pcapng`),
-      filters: [{ name: '抓包文件', extensions: ['pcapng'] }]
-    });
-    if (res.canceled || !res.filePath) return { ok: false, canceled: true };
-    fs.mkdirSync(path.dirname(res.filePath), { recursive: true });
-    const src = files[files.length - 1];
-    fs.copyFileSync(src.file, res.filePath);
-    return { ok: true, path: res.filePath, size: src.size };
+    if (!job.stopped || job.saving) return { ok: false, error: '请等待抓包停止或当前保存完成' };
+    job.saving = true;
+    let outputDir;
+    try {
+      const names = (await fs.promises.readdir(job.dir)).filter(f => /\.(pcapng|pcap)$/i.test(f)).sort();
+      if (!names.length) return { ok: false, error: '没有可保存的数据（未捕获到报文）' };
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      let dest, singlePath;
+      if (names.length > 1) {
+        const res = await dialog.showOpenDialog({ title: `保存全部 ${names.length} 卷：选择父目录`, properties: ['openDirectory', 'createDirectory'] });
+        if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
+        dest = res.filePaths[0];
+      } else {
+        const ext = path.extname(names[0]);
+        const res = await dialog.showSaveDialog({ title: '保存抓包文件', defaultPath: path.join(getUserData(), 'captures', `live-${stamp}${ext}`), filters: [{ name: '抓包文件', extensions: [ext.slice(1)] }] });
+        if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+        dest = path.dirname(res.filePath);
+        await fs.promises.mkdir(dest, { recursive: true });
+        singlePath = res.filePath;
+      }
+      const relative = path.relative(await fs.promises.realpath(path.dirname(job.dir)), await fs.promises.realpath(dest));
+      if (!relative || !(relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))) {
+        return { ok: false, error: '请选择抓包临时目录以外的位置' };
+      }
+      const stagingPrefix = '.incomplete-';
+      outputDir = await fs.promises.mkdtemp(path.join(dest, `${stagingPrefix}live-${stamp}-`));
+      let size = 0;
+      for (const name of names) {
+        const src = path.join(job.dir, name);
+        const staged = path.join(outputDir, name);
+        await fs.promises.copyFile(src, staged, fs.constants.COPYFILE_EXCL);
+        const bytes = (await fs.promises.stat(src)).size;
+        if ((await fs.promises.stat(staged)).size !== bytes) throw new Error(`卷大小不符：${name}`);
+        if (singlePath) await fs.promises.rename(staged, singlePath);
+        size += bytes;
+      }
+      const finalPath = singlePath || path.join(dest, path.basename(outputDir).slice(stagingPrefix.length));
+      if (singlePath) await fs.promises.rmdir(outputDir).catch(() => {});
+      else await fs.promises.rename(outputDir, finalPath);
+      return { ok: true, path: finalPath, count: names.length, size };
+    } catch (err) {
+      if (outputDir) await fs.promises.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+      return { ok: false, error: `保存失败，临时卷已保留：${err.message}` };
+    } finally { job.saving = false; }
   });
 
   ipcMain.handle('live:discard', async (_e, { jobId }) => {
     const job = LIVE_JOBS.get(jobId);
     if (!job) return { ok: false };
+    if (job.saving) return { ok: false, error: '正在保存，请稍后再丢弃' };
     try { job.child.kill(); } catch { /* 忽略 */ }
-    if (job.timer) clearInterval(job.timer);
+    job.stopPreview();
+    job.finalPreviewController.abort();
+    await Promise.allSettled([job.pendingPreview, job.finalPreview]);
     try { fs.rmSync(job.dir, { recursive: true, force: true }); } catch { /* 忽略 */ }
     LIVE_JOBS.delete(jobId);
     return { ok: true };

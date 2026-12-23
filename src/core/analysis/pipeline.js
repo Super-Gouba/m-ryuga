@@ -5,10 +5,10 @@ const { readCapture } = require('../pcap/reader');
 const { decodePacket } = require('../pcap/packets');
 const { CallAnalyzer } = require('./calls');
 const { diagnoseCall, callSummary } = require('./diagnose');
-const { assembleStream, encodeWav } = require('../media/assembler');
+const { RtpStream, assembleStream } = require('../media/assembler');
 const { extract2833, extractSipInfoDtmf, detectInbandDtmf, mergeDtmf } = require('../media/dtmf');
 const { buildLadder, msgClass } = require('./ladder');
-const { looksLikeTextSip, parseTextLog } = require('../parse/textlog');
+const { ipKey, splitAddr, looksLikeTextSip, parseTextLog } = require('../parse/textlog');
 const fs = require('fs');
 const path = require('path');
 
@@ -79,10 +79,10 @@ async function analyzeFile(filePath, fileId, onProgress, signal) {
     format: 'pcap',
     truncated: !!analyzer.truncated,
     stats: analyzer.stats,
-    calls: calls.map(c => ({ id: c.id, callId: c.callId, summary: c.summary, diag: c.diag })),
+    calls: calls.map(c => ({ id: c.id, callId: c.callId, summary: c.summary, diag: c.diag, mergedLegs: c.raw.mergedLegs })),
     sipMsgs: analyzer.sipMsgs,
     rtpStreams: [...analyzer.rtpStreams.values()].map(st => ({
-      key: st.key, callId: st.callId, dir: st.dir, codecName: st.codecName, pt: st.pt,
+      key: st.key, ssrc: st.ssrc, callId: st.callId, dir: st.dir, codecName: st.codecName, pt: st.pt,
       pktsCount: st.pkts.length, lost: st.lost, outOfOrder: st.outOfOrder, duplicates: st.duplicates,
       jitterMs: st.jitterMs, firstTsUs: st.firstTsUs, lastTsUs: st.lastTsUs, clock: st.clock,
       eventPt: st.eventPt, rtpmaps: st.rtpmaps,
@@ -131,11 +131,35 @@ async function analyzeTextLog(filePath, fileId, onProgress, signal, stat) {
     isTextLog: true,
     truncated: false,
     stats: analyzer.stats,
-    calls: calls.map(c => ({ id: c.id, callId: c.callId, summary: c.summary, diag: c.diag })),
+    calls: calls.map(c => ({ id: c.id, callId: c.callId, summary: c.summary, diag: c.diag, mergedLegs: c.raw.mergedLegs })),
     sipMsgs: analyzer.sipMsgs,
     rtpStreams: [],
     sdpEndpoints: analyzer.sdpEndpoints
   };
+}
+
+function indexRtpSources(streams) {
+  const flows = new Map();
+  for (const s of streams) {
+    if (!flows.has(s.key)) flows.set(s.key, new Map());
+    const sources = flows.get(s.key);
+    if (!sources.has(s.ssrc)) sources.set(s.ssrc, []);
+    sources.get(s.ssrc).push(s);
+  }
+  return flows;
+}
+
+function matchRtpWindow(sources, ssrc, tsUs, ids) {
+  const windows = sources.get(ssrc);
+  if (!windows) return null;
+  let match = null;
+  for (const s of windows) {
+    if (!Number.isFinite(s.firstUs) || !Number.isFinite(s.lastUs) || s.lastUs < s.firstUs) return null;
+    if (tsUs < s.firstUs || tsUs > s.lastUs) continue;
+    if (match || !ids.has(s.callId)) return null;
+    match = s;
+  }
+  return match;
 }
 
 /**
@@ -143,12 +167,15 @@ async function analyzeTextLog(filePath, fileId, onProgress, signal, stat) {
  * 返回 { streams: { dir → { pcm, sampleRate, waveform, marks } }, dtmf: [...] }
  */
 async function analyzeMedia(analyzed, callId, onProgress, signal) {
-  const callRtp = analyzed.rtpStreams.filter(s => s.callId === callId);
-  if (!callRtp.length) return { streams: {}, dtmf: [] };
+  const legIds = callLegIds(analyzed, callId);
+  const callRtp = analyzed.rtpStreams.filter(s => legIds.has(s.callId));
+  const info = analyzed.sipMsgs.filter(m => legIds.has(m.callId) && m.method === 'INFO')
+    .flatMap(m => m.infoDtmf || extractSipInfoDtmf([m]));
+  if (!callRtp.length) return { streams: {}, dtmf: mergeDtmf([], info, []) };
   // 重新扫文件收集该通话的 RTP 原始数据（避免首扫常驻 1GiB 内存）
-  const analyzer = new CallAnalyzer('media');
-  const needFlows = new Set(callRtp.map(s => s.key));
-  const t0 = Date.now();
+  const collected = new Map();
+  const needFlows = indexRtpSources(analyzed.rtpStreams);
+  let lastProgress = Date.now();
   try {
     let sinceYield = 0;
     for await (const pkt of readCapture(analyzed.filePath, signal)) {
@@ -156,23 +183,22 @@ async function analyzeMedia(analyzed, callId, onProgress, signal) {
       const dec = decodePacket(pkt.data, pkt.link);
       if (!dec || dec.proto !== 'UDP' || dec.payload.length < 12) continue;
       const key = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
-      if (!needFlows.has(key)) continue;
+      const sources = needFlows.get(key);
+      if (!sources) continue;
       const { parseRtp } = require('../rtp/parser');
       const rtp = parseRtp(dec.payload);
-      if (!rtp) continue;
-      let st = analyzer.rtpStreams.get(key);
+      const known = rtp && matchRtpWindow(sources, rtp.ssrc, pkt.tsUs, legIds);
+      if (!known) continue;
+      let st = collected.get(known);
       if (!st) {
-        const { RtpStream } = require('../media/assembler');
-        st = new RtpStream(key, null);
+        st = new RtpStream(key, known.dir);
         st.callId = callId;
-        const known = callRtp.find(s => s.key === key);
-        if (known) {
-          st.dir = known.dir; st.codecName = known.codecName;
-          st.pt = known.pt; st.clock = known.clock;
-          if (known.eventPt != null) st.eventPt = known.eventPt;
-          if (known.rtpmaps && Object.keys(known.rtpmaps).length) st.rtpmaps = known.rtpmaps;
-        }
-        analyzer.rtpStreams.set(key, st);
+        st.ssrc = rtp.ssrc;
+        st.codecName = known.codecName;
+        st.pt = known.pt; st.clock = known.clock;
+        if (known.eventPt != null) st.eventPt = known.eventPt;
+        if (known.rtpmaps && Object.keys(known.rtpmaps).length) st.rtpmaps = known.rtpmaps;
+        collected.set(known, st);
       }
       st.addRtp(pkt.tsUs, rtp, null);
       // 每 200 包让出事件循环，避免媒体重扫时阻塞主进程
@@ -180,24 +206,27 @@ async function analyzeMedia(analyzed, callId, onProgress, signal) {
         sinceYield = 0;
         await new Promise(r => setImmediate(r));
       }
-      if (Date.now() - t0 > 200) {
-        onProgress?.({ stage: 'media-collect', pct: null, detail: `收集 ${[...analyzer.rtpStreams.values()].reduce((n, s) => n + s.pkts.length, 0)} RTP 包` });
+      const now = Date.now();
+      if (onProgress && now - lastProgress >= 200) {
+        lastProgress = now;
+        onProgress?.({ stage: 'media-collect', pct: null, detail: `收集 ${[...collected.values()].reduce((n, s) => n + s.pkts.length, 0)} RTP 包` });
       }
     }
   } catch (e) { /* 中断抓包容忍 */ }
 
   const streams = {};
-  const dirStreams = [...analyzer.rtpStreams.values()];
-  // 用首扫确定的 dir 标注
-  for (const st of dirStreams) {
-    const known = callRtp.find(s => s.key === st.key);
-    st.dir = known?.dir || null;
-    st.codecName = known?.codecName || st.codecName;
-  }
-
+  const dirStreams = [...collected.values()];
   // 方向归位：无 SDP 时首扫可能把两个方向的流都标成 A2B，直接按 dir 落槽会互相覆盖。
   // 这里改为「先用 dir，冲突/缺失时按包数补齐」，并丢弃 0 包的流（多为 RTCP 或误判）。
-  const active = dirStreams.filter(st => st.pkts.length > 0);
+  const groups = new Map();
+  for (const st of dirStreams.filter(st => st.pkts.length > 0)) {
+    if (!groups.has(st.key)) groups.set(st.key, []);
+    groups.get(st.key).push(st);
+  }
+  const active = [...groups.values()].map(group => {
+    group.sort((a, b) => a.firstTsUs - b.firstTsUs);
+    return group[0];
+  });
   const bySlot = { a: null, b: null };
   for (const st of active) {
     const slot = st.dir === 'B2A' ? 'b' : 'a';
@@ -210,7 +239,7 @@ async function analyzeMedia(analyzed, callId, onProgress, signal) {
   if (!bySlot.b) bySlot.b = rest.shift() || null;
 
   let idx = 0;
-  const dtmfParts = { e2833: [], info: [], inband: [] };
+  const dtmfParts = { e2833: [], inband: [] };
   const seen = new Set();
   for (const slot of ['a', 'b']) {
     const st = bySlot[slot];
@@ -219,62 +248,49 @@ async function analyzeMedia(analyzed, callId, onProgress, signal) {
     if (signal?.aborted) break;
     idx++;
     onProgress?.({ stage: 'media-decode', pct: Math.round(idx / 2 * 100), detail: `解码 ${slot === 'a' ? '主叫' : '被叫'}方向` });
-    const res = assembleStream(st, {});
-    const desc = {
-      key: st.key, dir: st.dir || (slot === 'a' ? 'A2B' : 'B2A'), codec: st.codecName,
-      firstUs: st.firstUs || st.firstTsUs, lastUs: st.lastUs,
-      packets: st.pkts.length, lost: st.lost, jitterMs: st.jitterMs, sampleRate: res.sampleRate
-    };
-    if (res.pcm) {
-      streams[slot] = { ...res, ...desc };
-      if (res.pcm.length < res.sampleRate * 300) {
-        dtmfParts.inband.push(...detectInbandDtmf(res.pcm, res.sampleRate, st.firstUs || st.firstTsUs));
+    const group = groups.get(st.key);
+    const decoded = group.map(part => {
+      const res = assembleStream(part, {});
+      if (res.pcm && res.pcm.length < res.sampleRate * 300) {
+        dtmfParts.inband.push(...detectInbandDtmf(res.pcm, res.sampleRate, part.firstTsUs));
       }
-    } else {
-      streams[slot] = { ...desc, pcm: null, waveform: null, marks: res.marks, unsupported: res.unsupported };
-    }
-    const eventPkts = st.pkts.filter(p => p.pt === st.eventPt);
-    if (st.eventPt != null && eventPkts.length) {
-      dtmfParts.e2833.push(...extract2833(eventPkts, 8000));
-    }
+      if (part.eventPt != null) {
+        dtmfParts.e2833.push(...extract2833(part.pkts.filter(p => p.pt === part.eventPt), 8000));
+      }
+      return res;
+    });
+    streams[slot] = {
+      ...joinDecoded(decoded), key: st.key, dir: st.dir || (slot === 'a' ? 'A2B' : 'B2A'),
+      codec: [...new Set(group.map(p => p.codecName).filter(Boolean))].join(' / ') || st.codecName,
+      firstUs: st.firstTsUs, lastUs: group.reduce((end, p) => Math.max(end, p.lastTsUs), st.lastTsUs),
+      packets: group.reduce((n, p) => n + p.pkts.length, 0), lost: group.reduce((n, p) => n + p.lost, 0), jitterMs: st.jitterMs
+    };
   }
-  // SIP INFO DTMF
-  const infoMsgs = analyzed.sipMsgs.filter(m => m.callId === callId && m.method === 'INFO');
-  if (infoMsgs.length) {
-    // 需要原始 body：从完整解析再次提取（sipMsgs 存的是瘦身记录）——从文件重取 INFO body
-    const infoBodies = await reparseInfoBodies(analyzed.filePath, infoMsgs, signal);
-    dtmfParts.info.push(...extractSipInfoDtmf(infoBodies));
-  }
-  const dtmf = mergeDtmf(dtmfParts.e2833, dtmfParts.info, dtmfParts.inband);
+  const dtmf = mergeDtmf(dtmfParts.e2833, info, dtmfParts.inband);
   return { streams, dtmf };
 }
 
-/** 重扫文件获取 INFO 消息完整 body */
-async function reparseInfoBodies(filePath, infoMsgs, signal) {
-  const { parseSip } = require('../sip/parser');
-  const out = [];
-  const targets = infoMsgs.map(m => ({ tsUs: m.tsUs, src: m.src }));
-  let sinceYield = 0;
-  for await (const pkt of readCapture(filePath, signal)) {
-    if (signal?.aborted || out.length >= targets.length) break;
-    const dec = decodePacket(pkt.data, pkt.link);
-    if (!dec || dec.proto !== 'UDP' || !dec.payload.length) continue;
-    if (!looksLikeSipPayload(dec.payload)) continue;
-    const msg = parseSip(dec.payload, { srcIp: dec.srcIp, sport: dec.sport, dstIp: dec.dstIp, dport: dec.dport });
-    if (!msg || msg.method !== 'INFO') continue;
-    const hit = targets.find(t => Math.abs(t.tsUs - pkt.tsUs) < 2e6 && t.src === `${dec.srcIp}:${dec.sport}`);
-    if (hit) out.push({ tsUs: pkt.tsUs, body: msg.body || '', contentType: msg.contentType });
-    if (++sinceYield >= 200) {
-      sinceYield = 0;
-      await new Promise(r => setImmediate(r));
-    }
+// 每个 SSRC 独立解码后，按首包顺序拼入同一方向；不同采样率统一到最高采样率。
+function joinDecoded(parts) {
+  const audio = parts.filter(p => p.pcm?.length);
+  if (audio.length < 2) return audio[0] || parts[0];
+  const sampleRate = audio.reduce((r, p) => Math.max(r, p.sampleRate), 0);
+  const lengthAtRate = p => Math.round(p.pcm.length * sampleRate / p.sampleRate);
+  const pcm = new Int16Array(audio.reduce((n, p) => n + lengthAtRate(p), 0));
+  let offset = 0;
+  for (const p of audio) {
+    const len = lengthAtRate(p);
+    if (p.sampleRate === sampleRate) pcm.set(p.pcm, offset);
+    else for (let i = 0; i < len; i++) pcm[offset + i] = p.pcm[Math.floor(i * p.sampleRate / sampleRate)];
+    offset += len;
   }
-  return out;
-}
-
-function looksLikeSipPayload(payload) {
-  const head = payload.slice(0, 64).toString('latin1');
-  return /^SIP\/2\.0 \d{3}/.test(head) || /^[A-Z]+ \S+ SIP\/2\.0\r?\n/.test(head);
+  const bin = Math.round(sampleRate * 0.02);
+  const waveform = new Float32Array(Math.ceil(pcm.length / bin));
+  for (let i = 0; i < pcm.length; i++) {
+    const at = Math.floor(i / bin);
+    waveform[at] = Math.max(waveform[at], Math.abs(pcm[i]) / 32768);
+  }
+  return { pcm, sampleRate, waveform, marks: parts.flatMap(p => p.marks), unsupported: null };
 }
 
 /** 通话的 SIP 流序图 + 全部报文（前端详情页） */
@@ -288,16 +304,17 @@ async function scanCallDtmf(analyzed, callId, signal) {
 
   const out = [];
   // 1) SIP INFO 通道
+  const legIds = callLegIds(analyzed, callId);
   for (const m of analyzed.sipMsgs) {
-    if (m.callId !== callId || m.method !== 'INFO' || !m.body) continue;
-    const hit = String(m.body).match(/Signal\s*=\s*([0-9*#ABCD])/i);
-    if (hit) out.push({ digit: hit[1], startUs: m.tsUs, endUs: m.tsUs, durationMs: null, via: 'SIP INFO', src: m.src, dst: m.dst });
+    if (!legIds.has(m.callId) || m.method !== 'INFO' || !m.body) continue;
+    const hit = m.infoDtmf || extractSipInfoDtmf([m])[0];
+    if (hit) out.push({ digit: hit.digit, startUs: m.tsUs, endUs: m.tsUs, durationMs: hit.durationMs, via: 'SIP INFO', src: m.src, dst: m.dst });
   }
 
   // 2) RTP 通道：2833/4733 + 带内
-  const callStreams = analyzed.rtpStreams.filter(s => s.callId === callId);
+  const callStreams = analyzed.rtpStreams.filter(s => legIds.has(s.callId));
   if (callStreams.length && analyzed.filePath) {
-    const need = new Map(callStreams.map(s => [s.key, s]));
+    const need = indexRtpSources(analyzed.rtpStreams);
     const buckets = new Map();
     try {
       let sinceYield = 0;
@@ -306,11 +323,13 @@ async function scanCallDtmf(analyzed, callId, signal) {
         const dec = decodePacket(pkt.data, pkt.link);
         if (!dec || dec.proto !== 'UDP' || dec.payload.length < 12) continue;
         const key = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
-        if (!need.has(key)) continue;
+        const sources = need.get(key);
+        if (!sources) continue;
         const rtp = parseRtpLazy(dec.payload);
-        if (!rtp) continue;
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push({ tsUs: pkt.tsUs, ...rtp });
+        const known = rtp && matchRtpWindow(sources, rtp.ssrc, pkt.tsUs, legIds);
+        if (!known) continue;
+        if (!buckets.has(known)) buckets.set(known, []);
+        buckets.get(known).push({ tsUs: pkt.tsUs, ...rtp });
         // 每 200 包让出事件循环，避免重扫大文件时阻塞主进程
         if (++sinceYield >= 200) {
           sinceYield = 0;
@@ -322,8 +341,8 @@ async function scanCallDtmf(analyzed, callId, signal) {
     const { RtpStream, assembleStream } = require('../media/assembler');
     const { detectInbandDtmf } = require('../media/dtmf');
 
-    for (const [key, pkts] of buckets) {
-      const known = need.get(key);
+    for (const [known, pkts] of buckets) {
+      const key = known.key;
       const [fromAddr, toAddr] = key.split('>');
 
       // 2833：优先用已知 eventPt，否则按「动态 PT + 4 字节事件载荷」识别
@@ -389,30 +408,37 @@ function parseRtpLazy(payload) {
  * resolve(addr) 把实际抓到的 RTP 地址映射回 SDP 声明的端点：
  * 精确匹配 → 端口一致（NAT/媒体网关改写 IP）→ IP 一致（端口不同）→ 原样返回。
  */
-function sdpMediaEndpoints(analyzed, callId) {
+function sdpMediaEndpoints(analyzed, callId, legIds = callLegIds(analyzed, callId)) {
   const eps = (analyzed.sdpEndpoints || [])
-    .filter(e => e.callId === callId && e.ip && e.port)
+    .filter(e => legIds.has(e.callId) && e.ip && e.port)
     .map(e => ({ addr: `${e.ip}:${e.port}`, ip: e.ip, port: Number(e.port), dir: e.dir }));
-  const byAddr = new Set(eps.map(e => e.addr));
-  const resolve = (addr) => {
-    if (!addr) return addr;
-    if (byAddr.has(addr)) return addr;
-    const [ip, port] = String(addr).split(':');
-    const byPort = eps.find(e => e.port === Number(port));
-    if (byPort) return byPort.addr;
-    const byIp = eps.find(e => e.ip === ip);
-    if (byIp) return byIp.addr;
-    return addr;
+  const match = (addr) => {
+    const endpoint = splitAddr(addr);
+    if (!endpoint) return undefined;
+    const ip = ipKey(endpoint.ip), port = endpoint.port;
+    const exact = eps.find(e => ipKey(e.ip) === ip && e.port === port);
+    if (exact) return exact.addr;
+    const ports = new Map(eps.filter(e => e.port === port).map(e => [ipKey(e.ip), e.addr]));
+    if (ports.size === 1) return ports.values().next().value;
+    if (ports.size > 1) return undefined;
+    const hosts = new Map(eps.filter(e => ipKey(e.ip) === ip).map(e => [e.port, e.addr]));
+    if (hosts.size === 1) return hosts.values().next().value;
   };
-  return { eps, resolve };
+  return { eps, match, resolve: addr => match(addr) || addr };
+}
+
+function callLegIds(analyzed, callId) {
+  const call = analyzed.calls?.find(c => c.callId === callId);
+  return new Set([callId, ...(call?.mergedLegs || [])]);
 }
 
 function callLadder(analyzed, callId) {
-  const msgs = analyzed.sipMsgs.filter(m => m.callId === callId).sort((a, b) => a.tsUs - b.tsUs);
+  const legIds = callLegIds(analyzed, callId);
+  const msgs = analyzed.sipMsgs.filter(m => legIds.has(m.callId)).sort((a, b) => a.tsUs - b.tsUs);
   const { actors, lanes } = buildLadder(msgs);
   // 媒体流时间轴：供流序图绘制 RTP 长条（无 SDP 也能从 RTP 流本身得到）
   const media = analyzed.rtpStreams
-    .filter(s => s.callId === callId && (s.pktsCount || 0) > 0)
+    .filter(s => legIds.has(s.callId) && (s.pktsCount || 0) > 0)
     .map(s => {
       const [src, dst] = String(s.key).split('>');
       return {
@@ -423,16 +449,13 @@ function callLadder(analyzed, callId) {
     })
     .sort((a, b) => a.startUs - b.startUs);
 
-  // 保留实际抓到的 RTP 地址（不按 SDP resolve 替换）
-  // SDP 声明的媒体 IP 在 NAT 场景下与实际抓包 IP 不同，替换会导致错误映射
-  // observed 字段保留 SDP 声明地址，供 tooltip 对照
-  const { eps } = sdpMediaEndpoints(analyzed, callId);
+  // 生命线使用实际抓包地址，SDP 地址仅用于对照。
+  const { match } = sdpMediaEndpoints(analyzed, callId, legIds);
   for (const m of media) {
     m.observedSrc = m.src;
     m.observedDst = m.dst;
-    // SDP 端点仅作记录，不替换实际地址
-    m.sdpSrc = eps.find(e => e.port === Number(String(m.src).split(':')[1]))?.addr;
-    m.sdpDst = eps.find(e => e.port === Number(String(m.dst).split(':')[1]))?.addr;
+    m.sdpSrc = match(m.src);
+    m.sdpDst = match(m.dst);
   }
 
   // 媒体端点独立成列（Wireshark 风格：信令参与方在左、媒体端点在右），
@@ -441,9 +464,9 @@ function callLadder(analyzed, callId) {
   for (const m of media) {
     for (const addr of [m.src, m.dst]) {
       if (!addr) continue;
-      const ip = String(addr).split(':')[0];
+      const ip = ipKey(splitAddr(addr)?.ip);
       // 同 IP 归并到已有生命线（SIP 线或已建媒体线）
-      if (actors.some(a => String(a.label).split(':')[0] === ip)) continue;
+      if (ip && actors.some(a => ipKey(splitAddr(a.label)?.ip) === ip)) continue;
       // 新 IP：追加为右侧媒体列
       if (!actors.some(a => a.label === addr)) {
         actors.push({ id: addr, label: addr, kind: 'media' });
@@ -456,4 +479,4 @@ function callLadder(analyzed, callId) {
 
 function sanitize(s) { return String(s).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64); }
 
-module.exports = { analyzeFile, analyzeTextLog, analyzeMedia, callLadder, scanCallDtmf, sdpMediaEndpoints, MAX_FILE };
+module.exports = { indexRtpSources, matchRtpWindow, analyzeFile, analyzeTextLog, analyzeMedia, callLadder, scanCallDtmf, sdpMediaEndpoints, MAX_FILE };

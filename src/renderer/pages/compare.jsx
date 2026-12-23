@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useStore, api, fmtTime, trunc, registerPages } from '../App.jsx';
 
 /* ============================================================
@@ -27,32 +27,67 @@ function ComparePage() {
   const [removed, setRemoved] = useState(() => new Set());
   const [manualMs, setManualMs] = useState('');
 
+  const calibrationLock = useRef(false);
+  const compareRequest = useRef(0);
+  const transferRequest = useRef(0);
+  useEffect(() => () => { compareRequest.current++; transferRequest.current++; }, []);
+  const manualOffset = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(manualMs.trim())
+    ? Math.round(Number(manualMs) * 1000) : NaN;
+
+  const changeFile = (setter, value) => {
+    if (calibrationLock.current) return;
+    compareRequest.current++;
+    setPairs(null);
+    setBusy(false);
+    setManualMs('');
+    setter(value);
+  };
+
   const loadTransfers = async (fid) => {
+    const request = ++transferRequest.current;
     setEvFile(fid || '');
-    if (!fid) { setEvents([]); return; }
+    setEvents([]);
+    if (!fid) return;
     const r = await api.compareTransfers(fid);
-    setEvents(r.ok ? r.events || [] : []);
+    if (request === transferRequest.current) setEvents(r.ok ? r.events || [] : []);
   };
 
   const runCompare = async () => {
+    if (calibrationLock.current) return;
     if (!fa || !fb) return showToast('err', '请选择两个抓包文件');
     if (fa === fb) return showToast('err', '请选择两个不同的文件');
+    const request = ++compareRequest.current;
     setBusy(true);
     try {
       const r = await api.compareRun(fa, fb);
+      if (request !== compareRequest.current) return;
       if (r.ok) {
-        setPairs(r.pairs || []);
-        showToast(r.pairs.length ? 'ok' : 'info', `匹配到 ${r.pairs.length} 个同事务 Call-ID`);
+        const result = r.pairs || [];
+        setPairs(result);
+        showToast(result.length ? 'ok' : 'info', `匹配到 ${result.length} 个同事务 Call-ID`);
       } else showToast('err', r.error);
-    } finally { setBusy(false); }
+    } finally { if (request === compareRequest.current) setBusy(false); }
   };
 
   const calibrate = async (offsetUs, label) => {
-    const r = await api.compareCalibrate(fb, offsetUs);
-    if (r.ok) {
+    if (calibrationLock.current) return;
+    if (!Number.isFinite(offsetUs)) return showToast('err', '请输入有效的校准偏移');
+    calibrationLock.current = true;
+    const request = ++compareRequest.current;
+    setBusy('calibrating');
+    try {
+      const r = await api.compareCalibrate(fb, offsetUs);
+      if (request !== compareRequest.current) return;
+      if (!r.ok) return showToast('err', r.error || '校准失败');
+      setPairs(null);
       showToast('ok', `已校准文件 B（${label}），重新匹配…`);
       const rr = await api.compareRun(fa, fb);
+      if (request !== compareRequest.current) return;
       if (rr.ok) setPairs(rr.pairs || []);
+      else showToast('err', rr.error);
+    } finally {
+      calibrationLock.current = false;
+      if (request === compareRequest.current) setBusy(false);
     }
   };
 
@@ -87,15 +122,15 @@ function ComparePage() {
           <span style={{ fontFamily: 'var(--font-disp)', fontWeight: 700, color: 'var(--cyan)', letterSpacing: 1 }}>事务匹配</span>
           <span style={{ color: 'var(--fg3)', fontSize: 12 }}>同一 SIP Call-ID + CSeq 锚点对齐，估算两文件时钟差</span>
           <div style={{ flex: 1 }} />
-          <button className="btn primary" onClick={runCompare} disabled={busy}>{busy ? '匹配中…' : '开始匹配'}</button>
+          <button className="btn primary" onClick={runCompare} disabled={!!busy}>{busy === 'calibrating' ? '校准中…' : busy ? '匹配中…' : '开始匹配'}</button>
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <select className="input" style={{ flex: 1 }} value={fa} onChange={e => setFa(e.target.value)}>
+          <select className="input" style={{ flex: 1 }} value={fa} disabled={busy === 'calibrating'} onChange={e => changeFile(setFa, e.target.value)}>
             <option value="">— 文件 A（基准）—</option>
             {files.map(f => <option key={f.fileId} value={f.fileId}>{f.fileName}</option>)}
           </select>
           <span style={{ color: 'var(--cyan)', fontSize: 16 }}>⇄</span>
-          <select className="input" style={{ flex: 1 }} value={fb} onChange={e => setFb(e.target.value)}>
+          <select className="input" style={{ flex: 1 }} value={fb} disabled={busy === 'calibrating'} onChange={e => changeFile(setFb, e.target.value)}>
             <option value="">— 文件 B（待校准）—</option>
             {files.map(f => <option key={f.fileId} value={f.fileId}>{f.fileName}</option>)}
           </select>
@@ -112,7 +147,7 @@ function ComparePage() {
                   <td><span className={`badge ${p.confidence === 'high' ? 'ok' : p.confidence === 'medium' ? 'info' : 'mut'}`}>{p.confidence === 'high' ? '高' : p.confidence === 'medium' ? '中' : '低'}</span></td>
                   <td className="mono">{fmtOff(p.offsetUs)}</td>
                   <td>
-                    <button className="btn sm" onClick={() => calibrate(p.offsetUs, `自动 ${fmtOff(p.offsetUs)}`)}>按此校准 B</button>{' '}
+                    <button className="btn sm" disabled={busy || !Number.isFinite(p.offsetUs)} onClick={() => calibrate(p.offsetUs, `自动 ${fmtOff(p.offsetUs)}`)}>按此校准 B</button>{' '}
                     <button className="btn sm ghost" onClick={() => locateCall(p.callId)}>定位</button>
                   </td>
                 </tr>
@@ -124,10 +159,10 @@ function ComparePage() {
           <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' }}>
             <span style={{ color: 'var(--fg3)', fontSize: 12 }}>手动校准：B 时间加上</span>
             <input className="input" style={{ width: 120 }} placeholder="偏移 ms" value={manualMs}
-              onChange={e => setManualMs(e.target.value.replace(/[^\d.-]/g, ''))} />
+              onChange={e => setManualMs(e.target.value)} />
             <span style={{ color: 'var(--fg3)', fontSize: 12 }}>ms</span>
-            <button className="btn sm" disabled={manualMs === '' || manualMs === '-'}
-              onClick={() => calibrate(Math.round(parseFloat(manualMs) * 1000), `手动 ${manualMs} ms`)}>应用</button>
+            <button className="btn sm" disabled={busy || !Number.isFinite(manualOffset)}
+              onClick={() => calibrate(manualOffset, `手动 ${manualMs} ms`)}>应用</button>
             <span style={{ color: 'var(--fg3)', fontSize: 11.5 }}>（正值 = B 时钟偏慢）</span>
           </div>
         )}

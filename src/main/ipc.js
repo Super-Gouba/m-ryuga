@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const { analyzeFile, analyzeMedia, callLadder, scanCallDtmf, sdpMediaEndpoints } = require('../core/analysis/pipeline');
+const { analyzeFile, analyzeMedia, callLadder, scanCallDtmf } = require('../core/analysis/pipeline');
 const { runExport } = require('../core/export/exporter');
 const { matchTransactions, extractTransfers, applyCalibration, findCandidates } = require('../core/analysis/compare');
 const { sniffFormat } = require('../core/pcap/reader');
@@ -92,9 +92,6 @@ function registerIpc(app, win) {
     if (!s) return { ok: false, error: '会话不存在' };
     let dtmf = [];
     try { dtmf = await scanCallDtmf(s, callId); } catch { dtmf = []; }
-    // 按键行与 RTP 行一样，按 SDP 声明的媒体端点落位（实际抓包地址保留在 observedSrc/observedDst）
-    const { resolve } = sdpMediaEndpoints(s, callId);
-    dtmf = dtmf.map(d => ({ ...d, observedSrc: d.src, observedDst: d.dst, src: resolve(d.src), dst: resolve(d.dst) }));
     return { ok: true, ...callLadder(s, callId), dtmf };
   });
 
@@ -178,6 +175,7 @@ function registerIpc(app, win) {
     return { ok: true, events: extractTransfers(callsView) };
   });
   ipcMain.handle('compare:calibrate', (_e, { fileId, offsetUs }) => {
+    if (!Number.isFinite(offsetUs)) return { ok: false, error: '校准偏移必须是有限数字' };
     const s = sessions.get(fileId);
     if (!s) return { ok: false };
     s.sipMsgs = applyCalibration(s.sipMsgs, offsetUs);
@@ -193,7 +191,7 @@ function registerIpc(app, win) {
   ipcMain.handle('update:ignore', (_e, ver) => { globalThis.__mryugaUpdater?.setIgnored(ver); return true; });
   ipcMain.handle('update:setStartup', (_e, on) => { globalThis.__mryugaUpdater?.setStartupCheck(on); return true; });
   ipcMain.handle('update:clearPending', () => { globalThis.__mryugaUpdater?.clearPending(); return true; });
-  ipcMain.handle('update:openRelease', (_e, url) => { shell.openExternal(url || 'https://github.com/m-ryuga/m-ryuga/releases/latest'); return true; });
+  ipcMain.handle('update:openRelease', (_e, url) => { shell.openExternal(url || 'https://github.com/Super-Gouba/m-ryuga/releases/latest'); return true; });
   ipcMain.handle('updates:list', async () => {
     const u = globalThis.__mryugaUpdater;
     if (!u) return { ok: false, error: '更新组件未初始化' };
@@ -339,11 +337,13 @@ function registerIpc(app, win) {
     };
     p.stderr.on('data', onChunk);
     p.stdout.on('data', onChunk);
-    const timer = setTimeout(() => { try { p.kill(); } catch { /* 忽略 */ } reject(new Error('识别超时（10 分钟）')); }, 10 * 60 * 1000);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { p.kill(); } catch { /* 忽略 */ } }, 10 * 60 * 1000);
     p.on('error', e => { clearTimeout(timer); reject(e); });
     p.on('exit', code => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (timedOut) reject(new Error('识别超时（10 分钟）'));
+      else if (code === 0) resolve();
       else reject(new Error(`识别引擎退出码 ${code}${err ? '：' + err.trim().slice(-300) : ''}`));
     });
   });
@@ -554,15 +554,16 @@ function registerIpc(app, win) {
       };
     }
 
-    const tmpDir = dirCfg().cache;
-    fs.mkdirSync(tmpDir, { recursive: true });
     const jobs = [];
-    const temps = [];
+    let tmpDir;
     try {
+      const cache = dirCfg().cache;
+      fs.mkdirSync(cache, { recursive: true });
+      tmpDir = fs.mkdtempSync(path.join(cache, 'asr-'));
       if (localFile) {
         const wav = path.join(tmpDir, `asr-src-${Date.now()}.wav`);
         fs.copyFileSync(localFile, wav);
-        jobs.push({ ch: 'mix', wav }); temps.push(wav);
+        jobs.push({ ch: 'mix', wav });
       } else {
         const s = sessions.get(fileId);
         if (!s) return { ok: false, code: 'session', error: '会话不存在，请重新导入文件' };
@@ -575,7 +576,7 @@ function registerIpc(app, win) {
           if (!st?.pcm) continue;
           const wav = path.join(tmpDir, `asr-${Date.now()}-${ch}.wav`);
           fs.writeFileSync(wav, encodeWav(st.pcm, st.sampleRate));
-          jobs.push({ ch, wav, dur: st.pcm.length / st.sampleRate }); temps.push(wav);
+          jobs.push({ ch, wav, dur: st.pcm.length / st.sampleRate });
         }
         if (!jobs.length) {
           return { ok: false, code: 'audio', error: '该通话没有可解码的音频（编码暂不支持或未捕获 RTP）' };
@@ -617,7 +618,7 @@ function registerIpc(app, win) {
     } catch (e) {
       return { ok: false, code: 'run', error: String(e.message || e) };
     } finally {
-      for (const t of temps) { try { fs.unlinkSync(t); } catch { /* 忽略 */ } }
+      if (tmpDir) await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
 

@@ -316,6 +316,11 @@ function AppBar({ page, setPage, callCount, onImport, busy }) {
 function SearchBar() {
   const { state, dispatch } = useStore();
   const [q, setQ] = useState('');
+  const pickHit = c => {
+    if (state.activeFile && state.activeFile !== c.fileId) dispatch({ type: 'activeFile', fileId: c.fileId });
+    dispatch({ type: 'select', sel: { fileId: c.fileId, callId: c.callId } });
+    setQ('');
+  };
   const hits = q.trim()
     ? state.calls.filter(c =>
       (c.summary.fromUser || '').includes(q) || (c.summary.toUser || '').includes(q) ||
@@ -332,8 +337,8 @@ function SearchBar() {
           {hits.length === 0 && <div className="sp-empty">{t('list.empty')}</div>}
           {hits.slice(0, 30).map(c => (
             <div key={c.id} className="sp-row" role="option" tabIndex={0}
-              onClick={() => { dispatch({ type: 'select', sel: { fileId: c.fileId, callId: c.callId } }); setQ(''); }}
-              onKeyDown={e => { if (e.key === 'Enter') { dispatch({ type: 'select', sel: { fileId: c.fileId, callId: c.callId } }); setQ(''); } }}>
+              onClick={() => pickHit(c)}
+              onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickHit(c); } }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
                 <span className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>{trunc(c.callId, 28)}</span>
                 <SevBadge sev={c.summary.sev} />
@@ -367,7 +372,7 @@ function FileTabs({ files, activeFile, calls, onPick, onRemove, onImport }) {
         <div key={f.fileId} className="filetab" data-active={activeFile === f.fileId || undefined}
           role="tab" tabIndex={0} aria-selected={activeFile === f.fileId}
           onClick={() => onPick(f.fileId)}
-          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(f.fileId); } }}
+          onKeyDown={e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onPick(f.fileId); } }}
           title={`${f.path}${f.format === 'text' ? ` · ${t('tabs.textLog')}` : ''}`}>
           <span className="ft-ico">{f.format === 'text' ? '≡' : '◧'}</span>
           <span className="ft-name">{f.fileName}</span>

@@ -15,6 +15,12 @@ function looksLikeTextSip(head) {
   return lines.some(l => /^\s*CALLFLOW\|/.test(l) || SIP_START_RE.test(l.trim()));
 }
 
+function ipKey(ip) {
+  if (!ip || !ip.includes(':')) return ip;
+  try { return new URL(`http://[${ip}]/`).hostname.slice(1, -1); }
+  catch { return ip; }
+}
+
 function splitAddr(s) {
   const t = String(s || '').trim();
   if (!t) return null;
@@ -112,4 +118,4 @@ async function parseTextLog(filePath) {
   return { blocks, size: st.size };
 }
 
-module.exports = { looksLikeTextSip, parseTextLog, parseSipTextLog, MAX_TEXT };
+module.exports = { ipKey, splitAddr, looksLikeTextSip, parseTextLog, parseSipTextLog, MAX_TEXT };

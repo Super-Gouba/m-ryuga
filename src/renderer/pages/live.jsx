@@ -102,33 +102,46 @@ function LivePage() {
   };
 
   const save = async () => {
-    const r = await api.liveSave(jobId);
-    if (r.canceled) return;
-    if (!r.ok) return showToast('err', r.error || '保存失败');
-    showToast('ok', `已保存到 ${r.path}`);
-    setHistory(h => [{ jobId, path: r.path, size: r.size, at: Date.now() }, ...h].slice(0, 8));
-    await api.liveDiscard(jobId);
-    reset();
+    setBusy(true);
+    try {
+      const r = await api.liveSave(jobId);
+      if (canceledOrFail(r)) return;
+      showToast('ok', `已保存 ${r.count} 卷到 ${r.path}`);
+      setHistory(h => [{ jobId, path: r.path, size: r.size, at: Date.now() }, ...h].slice(0, 8));
+      await api.liveDiscard(jobId);
+      reset();
+    } catch (err) { showToast('err', `保存失败，临时文件已保留：${err.message}`); }
+    finally { setBusy(false); }
   };
 
   const discard = async () => {
-    await api.liveDiscard(jobId);
-    showToast('info', '已丢弃本次抓包');
-    reset();
+    if (!window.confirm('确定丢弃本次抓包的所有临时文件？此操作无法撤销。')) return;
+    setBusy(true);
+    try {
+      const r = await api.liveDiscard(jobId);
+      if (!r.ok) return showToast('err', r.error || '丢弃失败');
+      showToast('info', '已丢弃本次抓包');
+      reset();
+    } finally { setBusy(false); }
   };
 
   const analyzeSaved = async () => {
-    const r = await api.liveSave(jobId);
-    if (canceledOrFail(r)) return;
-    const sniff = await api.sniff(r.path);
-    if (!sniff.ok) return showToast('err', sniff.error);
-    const res = await api.analyzeStart(r.path);
-    if (!res.ok) return showToast('err', res.error);
-    dispatch({ type: 'fileAdded', file: { fileId: res.fileId, fileName: res.fileName, path: r.path, stats: res.stats, truncated: res.truncated, calls: res.calls } });
-    showToast('ok', `已导入分析：${res.calls.length} 通通话`);
-    await api.liveDiscard(jobId);
-    reset();
-    dispatch({ type: 'page', page: 'calls' });
+    setBusy(true);
+    try {
+      const r = await api.liveSave(jobId);
+      if (canceledOrFail(r)) return;
+      if (r.count !== 1) return showToast('info', `已保存全部 ${r.count} 卷到 ${r.path}，请逐卷导入分析`);
+      const sniff = await api.sniff(r.path);
+      if (!sniff.ok) return showToast('err', sniff.error);
+      const res = await api.analyzeStart(r.path);
+      if (!res.ok) return showToast('err', res.error);
+      dispatch({ type: 'fileAdded', file: { fileId: res.fileId, fileName: res.fileName, path: r.path, stats: res.stats, truncated: res.truncated, calls: res.calls } });
+      showToast('ok', `已导入分析：${res.calls.length} 通通话`);
+      await api.liveDiscard(jobId);
+      reset();
+      dispatch({ type: 'page', page: 'calls' });
+    } catch (err) { showToast('err', `操作失败，临时文件已保留：${err.message}`); }
+    finally { setBusy(false); }
   };
 
   const canceledOrFail = r => {
@@ -205,9 +218,10 @@ function LivePage() {
               <button className="btn danger" onClick={stop} disabled={busy}>■ 停止抓包</button>
             ) : (
               <>
-                <button className="btn primary" onClick={save}>保存抓包文件…</button>
-                <button className="btn" onClick={analyzeSaved}>保存并导入分析</button>
-                <button className="btn ghost" onClick={discard}>丢弃</button>
+                {(stopped?.files?.length || 0) > 1 && <span style={{ alignSelf: 'center', color: 'var(--fg2)', fontSize: 12 }}>共 {stopped.files.length} 卷；选择父目录后将全部保存到新文件夹，需逐卷导入分析。</span>}
+                <button className="btn primary" onClick={save} disabled={busy}>{busy ? '处理中…' : '保存抓包文件…'}</button>
+                <button className="btn" onClick={analyzeSaved} disabled={busy || (stopped?.files?.length || 0) > 1}>保存并导入分析</button>
+                <button className="btn ghost" onClick={discard} disabled={busy}>丢弃</button>
               </>
             )}
           </div>

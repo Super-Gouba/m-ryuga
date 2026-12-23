@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.28] — 2026-12-23
+
+### Added
+- Regression coverage for call and RTP attribution, TCP, capture export, PCAPNG reading, live capture saving, runtime resources, and comparison calibration.
+
+### Changed
+- Expanded the default test suite to run the additional regression checks.
+
+### Fixed
+- Isolated RTP and audio between calls that reuse media endpoints, including overlapping calls and reused SSRCs.
+- Corrected capture parsing and export handling, including PCAPNG section byte order and packet boundaries.
+- Corrected the fallback link for opening the latest release page.
+
 ## [1.0.27] — 2026-12-22
 
 ### Changed

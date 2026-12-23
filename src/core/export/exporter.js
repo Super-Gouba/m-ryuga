@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { assembleStream, encodeWav } = require('../media/assembler');
 const { fmtT } = require('../analysis/diagnose');
-const { analyzeMedia } = require('../analysis/pipeline');
+const { analyzeMedia, indexRtpSources, matchRtpWindow } = require('../analysis/pipeline');
 
 /** 遮蔽工具：号码遮蔽（保留后 4 位）、IP 遮蔽（保留前 2 段） */
 function maskUser(u, on) {
@@ -46,70 +46,139 @@ async function runExport(analyzed, callId, items, opts, onItem, signal) {
   return results;
 }
 
-/** 切出与通话关联的原始报文为 PCAPNG（按 callId 的 SIP + RTP 5 元组过滤） */
-async function exportPcapng(analyzed, callId, outPath, signal) {
-  const msgs = analyzed.sipMsgs.filter(m => m.callId === callId);
-  const flows = analyzed.rtpStreams.filter(s => s.callId === callId).map(s => s.key);
-  const flowSet = new Set(flows);
-  // 反向流键（B→A）
-  for (const f of flows) {
-    const m = f.match(/^([^:]+):(\d+)>([^:]+):(\d+)$/);
-    if (m) flowSet.add(`${m[3]}:${m[4]}>${m[1]}:${m[2]}`);
+function legIds(analyzed, callId) {
+  const call = analyzed.calls?.find(c => c.callId === callId);
+  return new Set([callId, ...(call?.mergedLegs || [])].filter(Boolean));
+}
+
+// 不从 TCP 片段或 IP 分片推测归属。原样写帧，故也不能忽略 UDP 尾随字节。
+function completeDatagram(pkt, dec) {
+  if (pkt.link !== 1 || dec.proto !== 'UDP' || dec.udpLen !== dec.payload.length + 8) return false;
+  const data = pkt.data;
+  const l4 = dec.payload.byteOffset - data.byteOffset - 8;
+  let ip = 14;
+  let type = data.readUInt16BE(12);
+  while ((type === 0x8100 || type === 0x88a8) && ip + 4 <= l4) {
+    type = data.readUInt16BE(ip + 2); ip += 4;
   }
-  const sipFlows = new Set(msgs.map(m => `${m.src}|${m.dst}`));
+  if (type === 0x86dd) return dec.ipVersion === 6 && l4 === ip + 40 && data.readUInt16BE(ip + 4) === dec.udpLen;
+  return type === 0x0800 && dec.ipVersion === 4 && l4 >= ip + 20 &&
+    !(data.readUInt16BE(ip + 6) & 0x3fff);
+}
+
+// 宽松 SIP 解析适合分析，但原包导出还须确认唯一 Call-ID 和完整消息边界。
+function datagramCallId(payload) {
+  if (!payload.length || !((payload[0] | 32) >= 97 && (payload[0] | 32) <= 122)) return false;
+  const { parseSip } = require('../sip/parser');
+  const msg = parseSip(payload);
+  if (!msg?.callId || msg.body == null) return false;
+  const head = payload.subarray(0, payload.length - msg.body.length).toString('latin1').trimEnd().split(/\r?\n/);
+  if (head.slice(1).some(line => !/^[\w.!%*+`'~-]+[ \t]*:/.test(line))) return false;
+  const headers = msg.hdrs;
+  if (headers.filter(([k]) => /^(call-id|i)$/i.test(k)).length !== 1) return false;
+  const lengths = headers.filter(([k]) => /^(content-length|l)$/i.test(k));
+  const complete = lengths.length ? lengths.length === 1 && /^\d+$/.test(lengths[0][1]) && Number(lengths[0][1]) === msg.body.length : msg.body.length === 0;
+  return complete && msg.callId;
+}
+
+/** 只写入能独立判定归属的 SIP 数据报和有明确 SDP 归属的定向 RTP。 */
+async function exportPcapng(analyzed, callId, outPath, signal) {
+  const ids = legIds(analyzed, callId);
+  const sourcesByFlow = indexRtpSources(analyzed.rtpStreams);
+  const endpoints = new Map();
+  for (const ep of analyzed.sdpEndpoints || []) {
+    const addr = `${ep.ip}:${ep.port}`;
+    if (!endpoints.has(addr)) endpoints.set(addr, []);
+    endpoints.get(addr).push(ep);
+  }
+  function confirmed(key, t) {
+    return key.split('>').every(addr => {
+      const active = endpoints.get(addr)?.filter(ep => (ep.tsUs ?? -Infinity) <= t && t < (ep.endUs ?? Infinity));
+      return active?.length && active.every(ep => ids.has(ep.callId));
+    });
+  }
+  const foreignByFlow = new Map();
+  for (const s of analyzed.rtpStreams) if (!ids.has(s.callId)) {
+    if (!foreignByFlow.has(s.key)) foreignByFlow.set(s.key, []);
+    foreignByFlow.get(s.key).push(s);
+  }
+  const { parseRtp } = require('../rtp/parser');
   const { readCapture } = require('../pcap/reader');
   const { decodePacket } = require('../pcap/packets');
 
   // PCAPNG 写出（EPB 块，简化 SHB+IDB）
-  const blocks = [];
-  // SHB
-  const shb = Buffer.alloc(28);
-  shb.writeUInt32LE(0x0A0D0D0A, 0); shb.writeUInt32LE(28, 4);
-  shb.writeUInt32BE(0x1A2B3C4D, 8); shb.writeUInt32LE(0xFFFFFFFF, 12); shb.writeUInt32LE(0xFFFFFFFF, 16);
-  shb.writeUInt32LE(28, 20); shb.writeUInt32LE(0x0A0D0D0A, 24);
-  blocks.push(shb);
-  // IDB（Ethernet）— 20 字节：type/len/linktype/reserved/snaplen/len
-  const idb = Buffer.alloc(20);
-  idb.writeUInt32LE(0x00000001, 0);  // block type
-  idb.writeUInt32LE(20, 4);          // total length
-  idb.writeUInt16LE(1, 8);           // linktype = Ethernet
-  idb.writeUInt16LE(0, 10);          // reserved
-  idb.writeUInt32LE(0x40000, 12);    // snaplen 256KiB
-  idb.writeUInt32LE(20, 16);         // total length (trailer)
-  blocks.push(idb);
-
   let count = 0, t0 = null, t1 = null;
-  for await (const pkt of readCapture(analyzed.filePath, signal)) {
-    if (signal?.aborted) break;
-    const dec = decodePacket(pkt.data, pkt.link);
-    if (!dec) continue;
-    const key = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
-    const revKey = `${dec.dstIp}:${dec.dport}>${dec.srcIp}:${dec.sport}`;
-    const isSip = sipFlows.has(`${dec.srcIp}:${dec.sport}|${dec.dstIp}:${dec.dport}`);
-    const isRtp = flowSet.has(key) || flowSet.has(revKey);
-    if (!isSip && !isRtp) continue;
-    // EPB
-    if (t0 === null) t0 = pkt.tsUs;
-    t1 = pkt.tsUs;
-    const ts = Math.round(pkt.tsUs); // 1e-6 res
-    const tsHigh = Math.floor(ts / 4294967296), tsLow = ts >>> 0;
-    const capLen = pkt.data.length;
-    const pad = (4 - (capLen % 4)) % 4;
-    const total = 32 + capLen + pad;
-    const blk = Buffer.alloc(total);
-    blk.writeUInt32LE(0x00000006, 0); blk.writeUInt32LE(total, 4);
-    blk.writeUInt32LE(0, 8); // iface 0
-    blk.writeUInt32LE(tsHigh, 12); blk.writeUInt32LE(tsLow, 16);
-    blk.writeUInt32LE(capLen, 20); blk.writeUInt32LE(capLen, 24);
-    pkt.data.copy(blk, 28);
-    blk.writeUInt32LE(total, total - 4);
-    blocks.push(blk);
-    count++;
-    if (blocks.length > 20000) { /* flush later */ }
+  let tcp = 0, unverified = 0, udp = 0;
+  async function* blocks() {
+    // SHB
+    const shb = Buffer.alloc(28);
+    shb.writeUInt32LE(0x0A0D0D0A, 0); shb.writeUInt32LE(28, 4);
+    shb.writeUInt32LE(0x1A2B3C4D, 8);
+    shb.writeUInt16LE(1, 12); shb.writeUInt16LE(0, 14);
+    shb.writeBigInt64LE(-1n, 16); shb.writeUInt32LE(28, 24);
+    yield shb;
+    // IDB（Ethernet）
+    const idb = Buffer.alloc(20);
+    idb.writeUInt32LE(0x00000001, 0);
+    idb.writeUInt32LE(20, 4);
+    idb.writeUInt16LE(1, 8);
+    idb.writeUInt16LE(0, 10);
+    idb.writeUInt32LE(0x40000, 12);
+    idb.writeUInt32LE(20, 16);
+    yield idb;
+    for await (const pkt of readCapture(analyzed.filePath, signal)) {
+      if (signal?.aborted) break;
+      const dec = decodePacket(pkt.data, pkt.link);
+      if (!dec || !completeDatagram(pkt, dec)) {
+        if (dec?.proto === 'TCP') tcp++;
+        else unverified++;
+        continue;
+      }
+      const key = `${dec.srcIp}:${dec.sport}>${dec.dstIp}:${dec.dport}`;
+      const sources = sourcesByFlow.get(key);
+      const rtp = sources && !(dec.payload[1] >= 192 && dec.payload[1] <= 223) && parseRtp(dec.payload);
+      const stream = rtp && matchRtpWindow(sources, rtp.ssrc, pkt.tsUs, ids);
+      const conflict = stream && foreignByFlow.get(key)?.some(s => !(pkt.tsUs < s.firstUs || pkt.tsUs > s.lastUs));
+      if (!(stream && !conflict && confirmed(key, pkt.tsUs))) {
+        const id = datagramCallId(dec.payload);
+        if (!id) udp++;
+        if (!ids.has(id)) continue;
+      }
+      // EPB
+      if (t0 === null) t0 = pkt.tsUs;
+      t1 = pkt.tsUs;
+      const ts = Math.round(pkt.tsUs); // 1e-6 res
+      const tsHigh = Math.floor(ts / 4294967296), tsLow = ts >>> 0;
+      const capLen = pkt.data.length;
+      const pad = (4 - (capLen % 4)) % 4;
+      const total = 32 + capLen + pad;
+      const blk = Buffer.alloc(total);
+      blk.writeUInt32LE(0x00000006, 0); blk.writeUInt32LE(total, 4);
+      blk.writeUInt32LE(0, 8); // iface 0
+      blk.writeUInt32LE(tsHigh, 12); blk.writeUInt32LE(tsLow, 16);
+      blk.writeUInt32LE(capLen, 20); blk.writeUInt32LE(capLen, 24);
+      pkt.data.copy(blk, 28);
+      blk.writeUInt32LE(total, total - 4);
+      yield blk;
+      count++;
+    }
   }
-  const buf = Buffer.concat(blocks);
-  await fs.promises.writeFile(outPath, buf);
-  return { path: outPath, packets: count, tStart: t0, tEnd: t1 };
+  const stage = await fs.promises.mkdtemp(path.join(path.dirname(outPath), '.mryuga-export-'));
+  const tmp = path.join(stage, 'capture');
+  try {
+    const { pipeline } = require('stream/promises');
+    await pipeline(blocks(), fs.createWriteStream(tmp, { flags: 'wx', mode: 0o600 }), { signal: signal ?? undefined });
+    signal?.throwIfAborted();
+    await fs.promises.rename(tmp, outPath);
+  } finally {
+    await fs.promises.rm(stage, { recursive: true, force: true });
+  }
+  const skipped = [];
+  if (tcp) skipped.push(`TCP ${tcp} 帧（不重组）`);
+  if (unverified) skipped.push(`未确认是完整以太网 UDP 数据报的 ${unverified} 帧（含可能的 IP 分片）`);
+  if (udp) skipped.push(`未确认 SIP 归属或未通过 SDP/RTP 匹配的 UDP 数据报 ${udp} 帧`);
+  const warning = skipped.length ? `仅导出 ${count} 帧。原抓包中另有以下数据未写入：${skipped.join('；')}。无法确定其中多少属于所选通话，导出可能不完整。` : null;
+  return { path: outPath, packets: count, tStart: t0, tEnd: t1, warning };
 }
 
 /** 分方向 WAV 导出：a（主叫→被叫 采集方向）/ b；混合 mono 可选 */
@@ -153,13 +222,12 @@ async function exportWavs(analyzed, callId, outDir, opts, signal) {
 
 /** HTML 报告（自包含单文件） */
 async function exportReport(analyzed, callId, outPath, opts, signal) {
-  const { diagnoseCall } = require('../analysis/diagnose');
-  const call = analyzed.callsRaw?.find(c => c.callId === callId);
-  const msgs = analyzed.sipMsgs.filter(m => m.callId === callId).sort((a, b) => a.tsUs - b.tsUs);
+  const ids = legIds(analyzed, callId);
+  const msgs = analyzed.sipMsgs.filter(m => ids.has(m.callId)).sort((a, b) => a.tsUs - b.tsUs);
   const media = await analyzeMedia(analyzed, callId, null, signal);
   const mU = opts.maskUser, mIp = opts.maskIp;
   const ipM = (s) => maskIp(s, mIp);
-  const rows = msgs.map(m => `<tr class="c-${msgClassSafe(m)}"><td>${fmtT(m.tsUs)}</td><td>${ipM(m.src)}</td><td>${ipM(m.dst)}</td><td>${esc(m.startLine)}</td></tr>`).join('');
+  const rows = msgs.map(m => `<tr class="c-${msgClassSafe(m)}"><td>${fmtT(m.tsUs)}</td><td>${ipM(m.src)}</td><td>${ipM(m.dst)}</td><td>${esc(mU && m.kind === 'request' ? `${m.method} **** SIP/2.0` : m.startLine)}</td></tr>`).join('');
   const streams = Object.entries(media.streams).map(([slot, s]) =>
     `<div class="stream"><b>${slot === 'a' ? '主叫方向' : '被叫方向'}</b> ${esc(s.codec || '?')} ${s.pcm ? `${(s.pcm.length / s.sampleRate).toFixed(1)}s` : `未解码（${esc(s.unsupported || '')}）`} 丢包/间隔标记 ${s.marks?.length || 0} 处</div>`
   ).join('') || '<div class="stream">无媒体流</div>';
@@ -183,7 +251,7 @@ td{border-bottom:1px solid #182230;padding:5px 6px}.c-ok{color:var(--gr)}.c-inv{
 <b>开始</b><span>${msgs[0] ? fmtT(msgs[0].tsUs) : '-'}</span>
 <b>结束</b><span>${msgs.length ? fmtT(msgs[msgs.length - 1].tsUs) : '-'}</span>
 <b>报文数</b><span>${msgs.length}</span>
-<b>编码</b><span>${esc([...new Set(analyzed.rtpStreams.filter(s => s.callId === callId).map(s => s.codecName).filter(Boolean))].join(', ') || '-')}</span>
+<b>编码</b><span>${esc([...new Set(analyzed.rtpStreams.filter(s => ids.has(s.callId)).map(s => s.codecName).filter(Boolean))].join(', ') || '-')}</span>
 </div></div>
 <div class="card"><h3>媒体</h3>${streams}</div>
 <div class="card"><h3>DTMF 按键</h3><table><tr><th>时间</th><th>按键</th><th>方式</th><th>时长</th></tr>${dtmfRows}</table></div>

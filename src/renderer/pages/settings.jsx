@@ -360,7 +360,7 @@ function UpdateModal({ info, onClose }) {
     : phase === 'installing' ? '正在启动安装…' : '下载并安装';
 
   return (
-    <Overlay>
+    <Overlay label="发现新版本" onCancel={busy ? undefined : onClose}>
       <div className="card" style={{ width: 620, maxWidth: '94vw', maxHeight: '80vh', display: 'flex', flexDirection: 'column', padding: 20 }}>
         <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
           <span style={{ fontSize: 17, fontWeight: 700, color: 'var(--fg)' }}>发现新版本</span>
@@ -494,7 +494,7 @@ function ChangelogModal({ current, onClose }) {
   const isCurrent = tag => String(tag || '').replace(/^v/i, '') === String(current || '');
 
   return (
-    <Overlay>
+    <Overlay label={t('set.changelogTitle')} onCancel={onClose}>
       <div className="card" style={{ width: 860, maxWidth: '94vw', height: '76vh', padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '14px 20px', borderBottom: '1px solid var(--line)' }}>
           <span style={{ fontSize: 16, fontWeight: 700, color: 'var(--fg)' }}>{t('set.changelogTitle')}</span>
@@ -554,23 +554,15 @@ function ChangelogModal({ current, onClose }) {
 
 /* ---------- 关闭弹窗 ---------- */
 function CloseModal({ onClose }) {
-  const dialogRef = useRef(null);
   const [remember, setRemember] = useState(false);
   const [choice, setChoice] = useState('tray');
   const cancel = async () => { await api.cancelClose(); onClose(); };
   // 确认后必须清掉渲染层的 closeReq，否则从托盘恢复窗口时弹窗仍然停留在界面上
   const confirm = async () => { await api.resolveClose(choice, remember); onClose(); };
-  // Esc 取消关闭（与点 ✕ 一致，避免误触退出）
-  useEffect(() => {
-    const onKey = e => { if (e.key === 'Escape') cancel(); };
-    window.addEventListener('keydown', onKey);
-    dialogRef.current?.focus();
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
 
   return (
-    <Overlay>
-      <div ref={dialogRef} tabIndex={-1} className="close-modal" role="dialog" aria-modal="true" aria-label={t('close.title')}>
+    <Overlay label={t('close.title')} onCancel={cancel}>
+      <div className="close-modal">
         <div className="cm-head">
           <div className="cm-ico" data-tone={choice === 'exit' ? 'danger' : 'ok'}>
             {choice === 'exit' ? '⏻' : '⇲'}
@@ -616,8 +608,15 @@ function CloseModal({ onClose }) {
   );
 }
 
-function Overlay({ children }) {
-  return <div className="modal-mask">{children}</div>;
+function Overlay({ children, label, onCancel }) {
+  const ref = useRef(null);
+  React.useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} className="modal-mask" aria-label={label}
+    onCancel={e => { e.preventDefault(); onCancel?.(); }}>{children}</dialog>;
 }
 
 registerPages({ SettingsPage, UpdateModal, CloseModal });

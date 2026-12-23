@@ -18,7 +18,9 @@ class RtpStream {
     this.firstTsUs = null;
     this.lastTsUs = null;
     this.seqWrap = 0;
-    this._prevSeq = null;
+    this._minSeq = null;
+    this._maxSeq = null;
+    this._seenSeq = new Set();
     this.lost = 0;
     this.outOfOrder = 0;
     this.duplicates = 0;
@@ -35,7 +37,6 @@ class RtpStream {
   addRtp(tsUs, pkt, rtpmaps) {
     this.rtpmaps = rtpmaps || this.rtpmaps;
     const pt = pkt.pt;
-    if (pt >= 72 && pt <= 79) return false; // RFC 5761：72-79 为 RTCP 复用区间（动态 pt 如 telephone-event 101 不受影响）
     // 判定是否电话事件：由上层 rtpmap 声明 telephone-event
     const isEvent = this.eventPt != null && pt === this.eventPt;
     const rmThis = rtpmaps && rtpmaps[String(pt)];
@@ -50,14 +51,21 @@ class RtpStream {
     if (cname === 'TELEPHONE-EVENT') {
       this.eventPt = pt;
     }
-    // 丢包/乱序统计
-    if (this._prevSeq !== null) {
-      const delta = (pkt.seq - this._prevSeq + 65536) % 65536;
-      if (delta === 0) this.duplicates++;
-      else if (delta > 32768) { this.outOfOrder++; }
-      else if (delta > 1) this.lost += delta - 1;
+    // 以最高扩展序列号定位当前周期；迟到包可填补缺口，但不回退高水位。
+    let seq = pkt.seq;
+    if (this._maxSeq !== null) {
+      const delta = (seq - (this._maxSeq & 0xffff) + 65536) % 65536;
+      seq = this._maxSeq + (delta > 32768 ? delta - 65536 : delta);
     }
-    this._prevSeq = pkt.seq;
+    if (this._seenSeq.has(seq)) {
+      this.duplicates++;
+    } else {
+      if (this._maxSeq !== null && seq < this._maxSeq) this.outOfOrder++;
+      this._seenSeq.add(seq);
+      this._minSeq = this._minSeq === null ? seq : Math.min(this._minSeq, seq);
+      this._maxSeq = this._maxSeq === null ? seq : Math.max(this._maxSeq, seq);
+      this.lost = this._maxSeq - this._minSeq + 1 - this._seenSeq.size;
+    }
     // RFC3550 抖动：J += (|D| - J) / 16
     const clock = this.clock || 8000;
     const rtpTimeUs = (pkt.ts / clock) * 1e6;

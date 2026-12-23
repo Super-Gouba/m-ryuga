@@ -10,12 +10,13 @@ function isPcapMagic(m) {
 }
 
 /** 解析 PCAPNG 选项区 */
-function parsePcapngOptions(buf, start, end) {
+function parsePcapngOptions(buf, start, end, littleEndian) {
   const opts = {};
+  const rd16 = (o) => littleEndian ? buf.readUInt16LE(o) : buf.readUInt16BE(o);
   let o = start;
   while (o + 4 <= end) {
-    const code = buf.readUInt16LE(o); o += 2;
-    const len = buf.readUInt16LE(o); o += 2;
+    const code = rd16(o); o += 2;
+    const len = rd16(o); o += 2;
     if (code === 0) break;
     if (o + len > end) break;
     if (code === 9 && len >= 1) { // if_tsresol
@@ -51,60 +52,62 @@ async function* readPcapng(fh, signal) {
 
   while (true) {
     if (signal?.aborted) return;
-    while (bufEnd - bufStart < 12) { if (!(await readMore())) return; }
-    const p = bufStart;
-    let bt = buf.readUInt32LE(p);
-    if (bt !== 0x0A0D0D0A) {
-      // 首块必须是 SHB；若读到别的内容则按当前字节序尝试
-      bt = buf.readUInt32BE(p);
-      if (bt === 0x0A0D0D0A) littleEndian = false;
+    const offset = pos - (bufEnd - bufStart);
+    const invalid = (reason) => new Error(`PCAPNG 块错误（字节偏移 ${offset}）：${reason}`);
+    while (bufEnd - bufStart < 12) {
+      const more = await readMore();
+      if (signal?.aborted) return;
+      if (!more) {
+        if (bufEnd === bufStart && offset > 0) return;
+        throw invalid('块头不完整');
+      }
+    }
+    if (buf.readUInt32BE(bufStart) === 0x0A0D0D0A) {
+      const bom = buf.readUInt32BE(bufStart + 8);
+      if (bom !== 0x1A2B3C4D && bom !== 0x4D3C2B1A) throw invalid('SHB 字节序标记无效');
+      littleEndian = bom === 0x4D3C2B1A;
     }
     const rd32 = (o) => littleEndian ? buf.readUInt32LE(o) : buf.readUInt32BE(o);
+    const bt = rd32(bufStart), blen = rd32(bufStart + 4);
+    if (blen < 12 || blen % 4 !== 0) throw invalid(`块长度 ${blen} 无效`);
+    if (blen > CHUNK) throw invalid(`块长度 ${blen} 超过读取上限 ${CHUNK}`);
+    while (bufEnd - bufStart < blen) {
+      const more = await readMore();
+      if (signal?.aborted) return;
+      if (!more) throw invalid(`块不完整：声明 ${blen} 字节，实际 ${bufEnd - bufStart} 字节`);
+    }
+    // 补读可能把当前块搬到缓冲区开头，此后才能固定块偏移。
+    const p = bufStart;
+    if (rd32(p + blen - 4) !== blen) throw invalid('块首尾长度不一致');
+    bufStart += blen;
 
     if (bt === 0x0A0D0D0A) { // SHB
-      const blen = rd32(p + 4);
-      if (blen < 28 || blen > CHUNK) return;
-      while (bufEnd - bufStart < blen) { if (!(await readMore())) return; }
-      const bom = buf.readUInt32BE(p + 8);
-      littleEndian = bom === 0x1A2B3C4D;
-      bufStart += blen;
-      continue;
-    }
-    const blen = rd32(p + 4);
-    if (blen < 12 || blen > CHUNK) return;
-
-    if (bt === 0x00000001) { // IDB
-      while (bufEnd - bufStart < blen) { if (!(await readMore())) return; }
-      const linkType = buf.readUInt16LE(p + 8) | (buf.readUInt16LE(p + 10) << 16);
-      const opts = parsePcapngOptions(buf, p + 12, p + blen - 4);
-      ifaces.push({ link: linkType, name: opts.name || `if${ifaces.length}`, tsresol: opts.tsresol || 1e6 });
-      bufStart += blen;
-      continue;
-    }
-    if (bt === 0x00000006) { // EPB
-      while (bufEnd - bufStart < blen) { if (!(await readMore())) return; }
-      const ifaceId = rd32(p + 8);
-      const tsHigh = rd32(p + 12), tsLow = rd32(p + 16);
+      if (blen < 28) throw invalid('SHB 长度不足');
+      ifaces = [];
+    } else if (bt === 1) { // IDB
+      if (blen < 20) throw invalid('IDB 长度不足');
+      const link = littleEndian ? buf.readUInt16LE(p + 8) : buf.readUInt16BE(p + 8);
+      const opts = parsePcapngOptions(buf, p + 16, p + blen - 4, littleEndian);
+      ifaces.push({ link, snaplen: rd32(p + 12), name: opts.name || `if${ifaces.length}`, tsresol: opts.tsresol || 1e6 });
+    } else if (bt === 6) { // EPB
+      if (blen < 32) throw invalid('EPB 长度不足');
+      const ifaceId = rd32(p + 8), iface = ifaces[ifaceId];
       const capLen = rd32(p + 20);
-      const iface = ifaces[Math.min(ifaceId, ifaces.length - 1)] || { tsresol: 1e6, link: 1 };
-      const tsUs = (tsHigh * 4294967296 + tsLow) / iface.tsresol * 1e6;
-      const pktOff = p + 28;
-      const data = Buffer.from(buf.slice(pktOff, Math.min(pktOff + capLen, p + blen - 4)));
+      if (!iface) throw invalid(`EPB 引用未知接口 ${ifaceId}`);
+      if (capLen > blen - 32) throw invalid('EPB 捕获长度超出块边界');
+      const tsUs = (rd32(p + 12) * 4294967296 + rd32(p + 16)) * (1e6 / iface.tsresol);
+      const data = Buffer.from(buf.subarray(p + 28, p + 28 + capLen));
       yield { tsUs, data, ifaceId, link: iface.link, ifaceName: iface.name };
-      bufStart += blen;
-      continue;
-    }
-    if (bt === 0x00000003) { // SPB
-      while (bufEnd - bufStart < blen) { if (!(await readMore())) return; }
+    } else if (bt === 3) { // SPB
+      const iface = ifaces[0];
+      if (blen < 16) throw invalid('SPB 长度不足');
+      if (!iface) throw invalid('SPB 引用未知接口 0');
       const origLen = rd32(p + 8);
-      const data = Buffer.from(buf.slice(p + 12, p + blen - 4));
-      yield { tsUs: 0, data, ifaceId: 0, link: 1, ifaceName: ifaces[0]?.name || 'if0' };
-      bufStart += blen;
-      continue;
+      const capLen = Math.min(origLen, iface.snaplen || origLen);
+      if (Math.ceil(capLen / 4) * 4 !== blen - 16) throw invalid('SPB 捕获长度与块长度不符');
+      const data = Buffer.from(buf.subarray(p + 12, p + 12 + capLen));
+      yield { tsUs: 0, data, ifaceId: 0, link: iface.link, ifaceName: iface.name };
     }
-    // 其他块（NRB/ISB/DHB等）：跳过
-    while (bufEnd - bufStart < blen) { if (!(await readMore())) return; }
-    bufStart += blen;
   }
 }
 

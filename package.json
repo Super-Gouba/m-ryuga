@@ -1,7 +1,7 @@
 {
   "name": "m-ryuga",
   "productName": "M-Ryuga",
-  "version": "1.0.27",
+  "version": "1.0.28",
   "description": "Local-first VoIP capture workstation for SIP / RTP forensics and call-quality diagnostics",
   "main": "src/main/main.js",
   "author": "M-Ryuga contributors",
@@ -28,7 +28,7 @@
     "dev:ui": "vite",
     "dev": "cross-env VITE_DEV=1 electron .",
     "build:ui": "vite build",
-    "test": "node scripts/selftest.js",
+    "test": "node scripts/selftest.js && node scripts/audit-calls-test.js && node scripts/audit-tcp-test.js && node scripts/audit-rtp-test.js && node scripts/audit-export-test.js && node --test scripts/pcapng-reader-test.js scripts/test-live-save.js scripts/test-runtime-resources.js scripts/test-compare-calibration.js",
     "smoke:ui": "node scripts/smoke-ui.js",
     "icons": "node scripts/gen-icon.js",
     "pack": "npm run icons && npm run build:ui && electron-builder --dir",
