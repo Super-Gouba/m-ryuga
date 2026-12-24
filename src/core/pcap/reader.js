@@ -9,6 +9,16 @@ function isPcapMagic(m) {
   return m === 0xa1b2c3d4 || m === 0xd4c3b2a1 || m === 0xa1b23c4d || m === 0x4d3cb2a1;
 }
 
+/**
+ * 头部 4 字节是否抓包容器（pcap / pcapng）。
+ * 二进制抓包里常常原样带着 SIP 报文，按文本去嗅探会把它误判成文本日志。
+ */
+function isCaptureMagic(head) {
+  if (!head || head.length < 4) return false;
+  const m = head.readUInt32LE(0);
+  return m === 0x0A0D0D0A || isPcapMagic(m);
+}
+
 /** 解析 PCAPNG 选项区 */
 function parsePcapngOptions(buf, start, end, littleEndian) {
   const opts = {};
@@ -179,9 +189,7 @@ async function sniffFormat(filePath) {
     const buf = Buffer.alloc(4096);
     const { bytesRead } = await fh.read(buf, 0, 4096, 0);
     if (bytesRead >= 4) {
-      const le = buf.readUInt32LE(0);
-      if (le === 0x0A0D0D0A) return { ok: true, format: 'pcapng' };
-      if (isPcapMagic(le)) return { ok: true, format: 'pcap' };
+      if (isCaptureMagic(buf)) return { ok: true, format: buf.readUInt32LE(0) === 0x0A0D0D0A ? 'pcapng' : 'pcap' };
     }
     // 文本信令日志（VOS CALLFLOW / 纯 SIP 文本）
     const { looksLikeTextSip } = require('../parse/textlog');
@@ -192,4 +200,4 @@ async function sniffFormat(filePath) {
   } finally { if (fh) await fh.close().catch(() => {}); }
 }
 
-module.exports = { readCapture, sniffFormat, CHUNK };
+module.exports = { readCapture, sniffFormat, isCaptureMagic, CHUNK };

@@ -11,7 +11,12 @@ const SIP_START_RE = /^(SIP\/2\.0\s+\d{3}|(INVITE|ACK|BYE|CANCEL|REGISTER|OPTION
 const SIP_METHOD_RE = /^(INVITE|ACK|BYE|CANCEL|REGISTER|OPTIONS|INFO|PRACK|UPDATE|REFER|SUBSCRIBE|NOTIFY|MESSAGE|PUBLISH)$/i;
 
 function looksLikeTextSip(head) {
-  const lines = String(head || '').split(/\r?\n/).slice(0, 300);
+  const s = String(head || '');
+  if (!s) return false;
+  // 文本日志只会出现 \r \n \t 三种控制字符；二进制抓包解码出来一定夹带 NUL 等控制字节
+  const ctrl = (s.match(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g) || []).length;
+  if (ctrl > s.length * 0.005) return false;
+  const lines = s.split(/\r?\n/).slice(0, 300);
   return lines.some(l => /^\s*CALLFLOW\|/.test(l) || SIP_START_RE.test(l.trim()));
 }
 

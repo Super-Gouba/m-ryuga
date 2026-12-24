@@ -422,6 +422,32 @@ console.log(`合成抓包：${pkts.length} 包 → ${pcapFile}`);
   ok(logBlocks[0]?.srcIp === '1.2.3.4' && logBlocks[0]?.dport === 5060, 'CALLFLOW 收发地址解析');
   ok(/INVITE sip:200@/.test(logBlocks[0]?.text || ''), '请求行与无空行 SDP 保留');
 
+  // 二进制抓包内通常原样带着 SIP 报文，不能因此把整份 pcap 当成文本日志（否则只剩一条伪造时间的报文）
+  const { looksLikeTextSip } = require('../src/core/parse/textlog');
+  const { isCaptureMagic } = require('../src/core/pcap/reader');
+  const binHead = Buffer.concat([
+    buildPcap([]), // 24 字节 pcap 全局头，含 NUL 字节
+    Buffer.from('\r\nSIP/2.0 100 Giving it a try\r\nVia: SIP/2.0/UDP 10.0.0.2:5060\r\n', 'latin1')
+  ]);
+  ok(!looksLikeTextSip(binHead.toString('latin1')), '二进制头部内嵌 SIP 文本不判为文本日志');
+  ok(looksLikeTextSip(logText), '真实文本日志仍判为文本日志');
+  ok(isCaptureMagic(binHead), 'pcap 魔数识别为抓包容器');
+
+  const embFile = path.join(tmp, 'embedded-sip.pcap');
+  const embPkts = [];
+  const embInvite = sipMsg('INVITE', { 'Content-Type': 'application/sdp' }, SDP_A('10.0.0.1', 12000), { callId: 'embedded-1@pbx.local', cseq: 1, user: '2002' });
+  const emb100 = sipMsg(100, {}, '', { callId: 'embedded-1@pbx.local', cseq: 1, user: '2002' });
+  embPkts.push(ethPkt('10.0.0.1', 5060, '10.0.0.2', 5060, embInvite, (T0 + 1) * 1e6));
+  embPkts.push(ethPkt('10.0.0.2', 5060, '10.0.0.1', 5060, '\r\n' + emb100, (T0 + 1) * 1e6 + 1000));
+  fs.writeFileSync(embFile, buildPcap(embPkts));
+  const embFmt = await sniffFormat(embFile);
+  ok(embFmt.ok && embFmt.format === 'pcap', `含 SIP 文本的抓包识别为 ${embFmt.format}`);
+  const emb = await analyzeFile(embFile, 'embedded');
+  ok(emb.format === 'pcap', `内嵌 SIP 文本的抓包走抓包解析（实际 ${emb.format}）`);
+  ok(emb.stats.totalPkts === 2, `统计包数 ${emb.stats.totalPkts} === 2`);
+  ok(emb.stats.firstUs === (T0 + 1) * 1e6, `时间戳取抓包记录而非伪造时间（${emb.stats.firstUs}）`);
+  ok(emb.calls.length === 1 && emb.calls[0].summary.tStart === (T0 + 1) * 1e6, '通话开始时间来自抓包记录');
+
   console.log('\n[10] 带内 DTMF 判据');
   const { detectInbandDtmf } = require('../src/core/media/dtmf');
   const mkPcm = sec => new Int16Array(Math.round(8000 * sec));

@@ -1,7 +1,7 @@
 // M-Ryuga — 文件分析管线（worker 内执行）：流式读取 → SIP/RTP 收集 → 聚合 → 可选媒体深度分析
 // 要求⑤：单文件至 1 GiB；先通话与 SIP，再后台分析媒体；分阶段进度；可停止；中断抓包处理已写入内容
 
-const { readCapture } = require('../pcap/reader');
+const { readCapture, isCaptureMagic } = require('../pcap/reader');
 const { decodePacket } = require('../pcap/packets');
 const { CallAnalyzer } = require('./calls');
 const { diagnoseCall, callSummary } = require('./diagnose');
@@ -19,7 +19,7 @@ async function readHead(filePath, n = 4096) {
   try {
     const buf = Buffer.alloc(n);
     const { bytesRead } = await fh.read(buf, 0, n, 0);
-    return buf.slice(0, bytesRead).toString('utf8');
+    return buf.slice(0, bytesRead);
   } finally { await fh.close().catch(() => {}); }
 }
 
@@ -30,9 +30,13 @@ async function readHead(filePath, n = 4096) {
 async function analyzeFile(filePath, fileId, onProgress, signal) {
   const stat = await fs.promises.stat(filePath);
   if (stat.size > MAX_FILE) throw new Error(`文件超过 1 GiB 上限（${(stat.size / 1048576).toFixed(0)} MiB）`);
-  // 文本信令日志（VOS CALLFLOW / 纯 SIP 文本）走独立解析路径
+  // 文本信令日志（VOS CALLFLOW / 纯 SIP 文本）走独立解析路径。
+  // 必须先按容器魔数排除 pcap / pcapng：二进制抓包里原样带着 SIP 报文，
+  // 直接嗅探文本会把整份抓包误判为文本日志，只剩一条伪造时间的报文。
   const head = await readHead(filePath);
-  if (looksLikeTextSip(head)) return analyzeTextLog(filePath, fileId, onProgress, signal, stat);
+  if (!isCaptureMagic(head) && looksLikeTextSip(head.toString('utf8'))) {
+    return analyzeTextLog(filePath, fileId, onProgress, signal, stat);
+  }
   const analyzer = new CallAnalyzer(fileId);
   analyzer.stats.bytes = stat.size; // 概览「文件大小」直接取磁盘文件大小
   let lastPct = -1;

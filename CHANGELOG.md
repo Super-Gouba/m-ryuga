@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.29] — 2026-12-24
+
+### Fixed
+- **Binary captures are no longer mistaken for text signalling logs** — the format probe matched a SIP start line inside the raw pcap bytes, so some captures were parsed as plain text: the call list showed a single message with a fabricated 2023 timestamp, the duration was 0 and the ladder collapsed to one row. The container magic number now takes precedence, and the text probe rejects buffers that contain binary control bytes.
+
 ## [1.0.28] — 2026-12-23
 
 ### Added
